@@ -1,0 +1,60 @@
+namespace rv.desktop
+
+/// `dispatch_with`/`input_with` hand `on` the commands by move and want them
+/// back; `shell.on` takes the `Runner.next` form (a mutable borrow).
+fn on_harness(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    on(mut s, move msg, mut cmds)
+    cmds
+}
+
+test "messages from two different views reach the right on" {
+    let app = State.new()
+    let w = ui.Scene.new<Msg>(1000.0, 640.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+
+    // A message wrapped for the CPU view only touches the CPU view.
+    ui.dispatch_with(mut w, mut app, .Cpu(views.cpu.Msg.Poke), draw, on_harness)
+    assert app.cpu.pokes == 1
+    assert app.memory.pokes == 0
+    assert app.page is .Overview
+
+    // A message wrapped for the memory view only touches the memory view.
+    ui.dispatch_with(mut w, mut app, .Memory(views.memory.Msg.Poke), draw, on_harness)
+    assert app.cpu.pokes == 1
+    assert app.memory.pokes == 1
+
+    // Navigation stays in the shell.
+    ui.dispatch_with(mut w, mut app, .Nav(.Gpu), draw, on_harness)
+    assert app.page is .Gpu
+    assert app.gpu.pokes == 0
+}
+
+test "clicking a sidebar entry changes the page" {
+    let app = State.new()
+    let w = ui.Scene.new<Msg>(1000.0, 640.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+
+    let id = ui.key("root").child("sidebar").child("nav3")
+    let at = w.slab.shown.find(id) ?? 999999
+    assert at < w.slab.shown.presented.len()
+    let r = w.slab.shown.presented[at]
+    let x = r.x + r.w * 0.5
+    let y = r.y + r.h * 0.5
+    w.input_with(mut app, ui.Input.Down { x, y }, draw, on_harness)
+    w.input_with(mut app, ui.Input.Up { x, y }, draw, on_harness)
+    assert app.page is .Disk
+}
+
+test "every sidebar entry shows its stub page" {
+    let app = State.new()
+    let w = ui.Scene.new<Msg>(1000.0, 640.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+    for i in 0..9u64 {
+        let id = ui.key("root").child("sidebar").child("nav${i}")
+        let at = w.slab.shown.find(id) ?? 999999
+        assert at < w.slab.shown.presented.len()
+    }
+}

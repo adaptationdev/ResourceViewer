@@ -1,0 +1,33 @@
+/// The Resource Viewer window. F00 opens the shell with stub views and provides
+/// every `Live` layer here so later features never edit this wiring;
+/// F07 (docs/plan/features/F07-ui-shell.md) owns the live main loop from here on.
+namespace rv.desktop
+
+/// `Runner.next` hands the draw callback the window id; the shell draws the
+/// same tree for the one window it manages.
+fn draw_window(_id: ui.app.Main, s: State, mut v: ui.View<Msg>) {
+    draw(s, mut v)
+}
+
+fn shell(_s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    sh.window(ui.app.MAIN, "Resource Viewer", 1000.0, 640.0)
+}
+
+pub fn main() -> u8 {
+    provide {
+        ui.WindowHost, std.sys.SystemFs, std.sys.SystemStdio,
+        rv.cpu.Live, rv.memory.Live, rv.disk.Live, rv.disk.volumes.Live,
+        rv.network.Live, rv.processes.Live, rv.processes.control.Live, rv.gpu.Live, rv.sensors.Live,
+    } {
+        let r = ui.app.Runner.open<ui.app.Main, Msg>()
+        if r.open_error_count() > 0 {
+            std.sys.Stdio.eprintln("rv.desktop: the window could not open")
+            r.close()
+            return 2
+        }
+        let s = State.new()
+        while r.next(mut s, shell, draw_window, on) { () }
+        r.close()
+        0
+    }
+}

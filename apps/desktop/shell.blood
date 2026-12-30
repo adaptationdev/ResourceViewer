@@ -1,0 +1,150 @@
+/// The desktop shell: the sidebar, the page enum, and the glue that joins every
+/// view through `View.scope` and `Cmds.scope`. Each view keeps its own `State`,
+/// `Msg`, `draw` and `on` in `views/`; the shell only wraps and routes.
+/// F00 ships the skeleton with stub views; F07 (docs/plan/features/F07-ui-shell.md)
+/// owns the window, theme and live main loop from here on.
+namespace rv.desktop
+
+/// One page per sidebar entry, in sidebar order.
+@derive(Copy, Eq, Show)
+pub enum Page { Overview, Cpu, Memory, Disk, Network, Gpu, Processes, Sensors, Settings }
+
+pub const PAGES: [str; 9] = [
+    "Overview", "CPU", "Memory", "Disk", "Network", "GPU", "Processes", "Sensors", "Settings",
+]
+
+pub fn page_index(p: Page) -> u64 {
+    match p {
+        .Overview => 0,
+        .Cpu => 1,
+        .Memory => 2,
+        .Disk => 3,
+        .Network => 4,
+        .Gpu => 5,
+        .Processes => 6,
+        .Sensors => 7,
+        .Settings => 8,
+    }
+}
+
+pub fn page_at(i: u64) -> Page {
+    match i {
+        0 => .Overview,
+        1 => .Cpu,
+        2 => .Memory,
+        3 => .Disk,
+        4 => .Network,
+        5 => .Gpu,
+        6 => .Processes,
+        7 => .Sensors,
+        _ => .Settings,
+    }
+}
+
+/// Everything the window can react to: navigation, plus one wrapped message per
+/// view. `View.scope` and `Cmds.scope` map a view's own `Msg` into this enum.
+@derive(Copy)
+pub enum Msg {
+    Nav(Page)
+    Overview(views.overview.Msg)
+    Cpu(views.cpu.Msg)
+    Memory(views.memory.Msg)
+    Disk(views.disk.Msg)
+    Network(views.network.Msg)
+    Gpu(views.gpu.Msg)
+    Processes(views.processes.Msg)
+    Sensors(views.sensors.Msg)
+    Settings(views.settings.Msg)
+}
+
+/// The whole application state: the current page plus each view's own state.
+pub struct State {
+    pub page: Page
+    pub overview: views.overview.State
+    pub cpu: views.cpu.State
+    pub memory: views.memory.State
+    pub disk: views.disk.State
+    pub network: views.network.State
+    pub gpu: views.gpu.State
+    pub processes: views.processes.State
+    pub sensors: views.sensors.State
+    pub settings: views.settings.State
+}
+
+pub fn State.new() -> State {
+    State {
+        page: .Overview,
+        overview: views.overview.State {},
+        cpu: views.cpu.State {},
+        memory: views.memory.State {},
+        disk: views.disk.State {},
+        network: views.network.State {},
+        gpu: views.gpu.State {},
+        processes: views.processes.State {},
+        sensors: views.sensors.State {},
+        settings: views.settings.State {},
+    }
+}
+
+fn wrap_overview(move m: views.overview.Msg) -> Msg { .Overview(move m) }
+fn wrap_cpu(move m: views.cpu.Msg) -> Msg { .Cpu(move m) }
+fn wrap_memory(move m: views.memory.Msg) -> Msg { .Memory(move m) }
+fn wrap_disk(move m: views.disk.Msg) -> Msg { .Disk(move m) }
+fn wrap_network(move m: views.network.Msg) -> Msg { .Network(move m) }
+fn wrap_gpu(move m: views.gpu.Msg) -> Msg { .Gpu(move m) }
+fn wrap_processes(move m: views.processes.Msg) -> Msg { .Processes(move m) }
+fn wrap_sensors(move m: views.sensors.Msg) -> Msg { .Sensors(move m) }
+fn wrap_settings(move m: views.settings.Msg) -> Msg { .Settings(move m) }
+
+/// Sidebar plus the current page. Each page is a `View.scope`, so its keys and
+/// messages stay its own.
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let root = v.style(ui.Style { bg: .Some(t.bg) })
+    let side = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.all(12.0) })
+    let title = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let muted = v.style(ui.Style { color: .Some(t.muted) })
+    v.row("root", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
+        v.col("sidebar", ui.Box { w: .Fixed(190.0), h: .Fill, gap: 4.0, style: side }) { mut v =>
+            v.text("app", "Resource Viewer", title)
+            v.space()
+            for i in 0..9u64 {
+                let page = page_at(i)
+                let kind = if page == s.page { ui.kit.ButtonKind.Primary } else { ui.kit.ButtonKind.Secondary }
+                ui.kit.button(mut v, "nav${i}", PAGES[i], ui.kit.ButtonStyle { kind, fill: true }, .Dark, .Nav(page))
+            }
+            v.space()
+            v.text("foot", "F00 stub shell", muted)
+        }
+        v.col("content", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(20.0) }) { mut v =>
+            match s.page {
+                .Overview => v.scope("overview", wrap_overview, |mut v| views.overview.draw(s.overview, mut v)),
+                .Cpu => v.scope("cpu", wrap_cpu, |mut v| views.cpu.draw(s.cpu, mut v)),
+                .Memory => v.scope("memory", wrap_memory, |mut v| views.memory.draw(s.memory, mut v)),
+                .Disk => v.scope("disk", wrap_disk, |mut v| views.disk.draw(s.disk, mut v)),
+                .Network => v.scope("network", wrap_network, |mut v| views.network.draw(s.network, mut v)),
+                .Gpu => v.scope("gpu", wrap_gpu, |mut v| views.gpu.draw(s.gpu, mut v)),
+                .Processes => v.scope("processes", wrap_processes, |mut v| views.processes.draw(s.processes, mut v)),
+                .Sensors => v.scope("sensors", wrap_sensors, |mut v| views.sensors.draw(s.sensors, mut v)),
+                .Settings => v.scope("settings", wrap_settings, |mut v| views.settings.draw(s.settings, mut v)),
+            }
+        }
+    }
+}
+
+/// Routes one message: navigation here, everything else to the view it belongs
+/// to, through `Cmds.scope`.
+pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Nav(p) => s.page = p,
+        .Overview(m) => cmds.scope(wrap_overview, |mut c| views.overview.on(mut s.overview, move m, mut c)),
+        .Cpu(m) => cmds.scope(wrap_cpu, |mut c| views.cpu.on(mut s.cpu, move m, mut c)),
+        .Memory(m) => cmds.scope(wrap_memory, |mut c| views.memory.on(mut s.memory, move m, mut c)),
+        .Disk(m) => cmds.scope(wrap_disk, |mut c| views.disk.on(mut s.disk, move m, mut c)),
+        .Network(m) => cmds.scope(wrap_network, |mut c| views.network.on(mut s.network, move m, mut c)),
+        .Gpu(m) => cmds.scope(wrap_gpu, |mut c| views.gpu.on(mut s.gpu, move m, mut c)),
+        .Processes(m) => cmds.scope(wrap_processes, |mut c| views.processes.on(mut s.processes, move m, mut c)),
+        .Sensors(m) => cmds.scope(wrap_sensors, |mut c| views.sensors.on(mut s.sensors, move m, mut c)),
+        .Settings(m) => cmds.scope(wrap_settings, |mut c| views.settings.on(mut s.settings, move m, mut c)),
+    }
+}

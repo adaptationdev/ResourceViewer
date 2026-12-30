@@ -1,0 +1,26 @@
+/// Overview page stub: one card per metric with a value and a spark, and a card
+/// opens its page. F08 (docs/plan/features/F08-metric-views.md) owns this view;
+/// F00 ships only the shape the shell connects to.
+namespace rv.desktop.views.overview
+
+@derive(Copy, Eq, Show)
+pub enum Msg { Poke }
+
+pub struct State { pub pokes: u64 = 0 }
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let title = v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_SEMIBOLD) })
+    let muted = v.style(ui.Style { color: .Some(t.muted) })
+    v.col("overview", ui.Box { gap: 8.0 }) { mut v =>
+        v.text("title", "Overview", title)
+        v.text("stub", "Stub view: F08 draws one card per metric with a value and a spark.", muted)
+        v.text("pokes", "routed messages: ${s.pokes}", ui.StyleId.none())
+    }
+}
+
+pub fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Poke => s.pokes += 1,
+    }
+}

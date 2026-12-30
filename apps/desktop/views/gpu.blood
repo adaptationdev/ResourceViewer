@@ -1,0 +1,26 @@
+/// GPU page stub: one section per GPU, hiding a field only when the OS never
+/// offers it. F10 (docs/plan/features/F10-gpu.md) owns this view;
+/// F00 ships only the shape the shell connects to.
+namespace rv.desktop.views.gpu
+
+@derive(Copy, Eq, Show)
+pub enum Msg { Poke }
+
+pub struct State { pub pokes: u64 = 0 }
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let title = v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_SEMIBOLD) })
+    let muted = v.style(ui.Style { color: .Some(t.muted) })
+    v.col("gpu", ui.Box { gap: 8.0 }) { mut v =>
+        v.text("title", "GPU", title)
+        v.text("stub", "Stub view: F10 draws one section per GPU with load, memory, temperature and power.", muted)
+        v.text("pokes", "routed messages: ${s.pokes}", ui.StyleId.none())
+    }
+}
+
+pub fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Poke => s.pokes += 1,
+    }
+}
