@@ -1,9 +1,20 @@
 /// `rv.network`: received and sent bytes per interface.
-/// F00 ships the stub; F04 (docs/plan/features/F04-network.md) fills in the readers.
+/// Readers: Linux `/proc/net/dev`, Windows `GetIfTable2`, macOS `sysctl(NET_RT_IFLIST2)`.
+/// Decoders are pure functions over bytes. The package opens no socket: `test_caps` is only for
+/// the loopback transfer test.
 Package {
     name: "rv.network"
     version: "0.1.0"
     caps: [.Fs]
+    test_caps: [.Net]
     deps: [Dep { name: "rv.core" }]
-    ffi: Ffi { symbols: [] }
+    ffi: Ffi {
+        symbols: [
+            "FreeMibTable",
+            "GetIfTable2",
+            "memcpy",
+            "sysctl",
+        ]
+        windows: Link { libs: ["iphlpapi"] }
+    }
 }

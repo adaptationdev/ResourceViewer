@@ -1,0 +1,155 @@
+/// macOS counters from `sysctl({CTL_NET, PF_ROUTE, 0, AF_LINK, NET_RT_IFLIST2, 0})`.
+///
+/// `sysctl_iflist2` in XNU's `bsd/net/rtsock.c` writes one `RTM_IFINFO2` message per interface: an
+/// `if_msghdr2` (`bsd/net/if.h`), then the socket addresses named in `ifm_addrs`. The one for
+/// `RTA_IFP` is a `sockaddr_dl` (`bsd/net/if_dl.h`) that starts with the interface name. The
+/// link-layer address behind the name is never read. Asking for `AF_LINK` makes the kernel leave
+/// out the messages that carry IP addresses; other message types are skipped by their length.
+///
+/// Offsets were checked with Clang static assertions on those headers for arm64 and x86-64.
+/// `if_data64` is packed to 4 bytes.
+///
+/// The fields are 64-bit, but for a program that is not part of macOS the same function passes
+/// both byte counters through `ALIGN_BYTES`, a cast to 32 bits rounded down to 1024. They wrap
+/// every 4 GiB. A wrap moves the counter backwards and `rv.core.per_second` returns `None`, one
+/// gap. The high half is not rebuilt, because the collector keeps no previous reading.
+///
+/// The name is the kernel's (`en0`), unique on the system. A repeated name is `.Malformed`.
+namespace rv.network
+
+/// `<sys/socket.h>` and `<sys/sysctl.h>`.
+priv const DARWIN_CTL_NET: i32 = 4
+priv const DARWIN_PF_ROUTE: i32 = 17
+priv const DARWIN_AF_LINK: i32 = 18
+priv const DARWIN_NET_RT_IFLIST2: i32 = 6
+/// `<net/route.h>`.
+priv const DARWIN_RTM_VERSION: u8 = 5
+priv const DARWIN_RTM_IFINFO2: u8 = 0x12
+/// `RTAX_IFP`: socket addresses follow in bit order, and this is bit 4 of `ifm_addrs`.
+priv const DARWIN_RTAX_IFP: u32 = 4
+/// `<net/if.h>`.
+priv const DARWIN_IFF_UP: u32 = 0x1
+priv const DARWIN_IFF_LOOPBACK: u32 = 0x8
+priv const DARWIN_IFF_RUNNING: u32 = 0x40
+
+/// `sizeof(struct if_msghdr2)`, of which `ifm_data` is the last 128 bytes.
+priv const DARWIN_IFINFO2_BYTES: u64 = 160
+priv const DARWIN_OFF_VERSION: u64 = 2
+priv const DARWIN_OFF_TYPE: u64 = 3
+priv const DARWIN_OFF_ADDRS: u64 = 4
+priv const DARWIN_OFF_FLAGS: u64 = 8
+/// `ifm_data.ifi_ibytes` and `ifm_data.ifi_obytes`: 32 + 64 and 32 + 72.
+priv const DARWIN_OFF_IBYTES: u64 = 96
+priv const DARWIN_OFF_OBYTES: u64 = 104
+/// `sockaddr_dl`.
+priv const DARWIN_SDL_FAMILY: u64 = 1
+priv const DARWIN_SDL_NLEN: u64 = 5
+priv const DARWIN_SDL_DATA: u64 = 8
+
+/// `<sys/errno.h>`.
+priv const DARWIN_EPERM: i32 = 1
+priv const DARWIN_ENOENT: i32 = 2
+priv const DARWIN_ENOMEM: i32 = 12
+priv const DARWIN_EACCES: i32 = 13
+/// A larger interface list is refused.
+priv const DARWIN_LIST_CAP: u64 = 16_777_216
+
+pub shareable extern service DarwinOs {
+    /// `int sysctl(int *, u_int, void *, size_t *, void *, size_t)`. This form passes `NULL` as
+    /// `oldp`, which asks for the size.
+    @target(os: "macos")
+    priv fn sysctl_size(@ptr mib: [i32], namelen: u32, oldp: u64, mut oldlen: u64, newp: u64, newlen: u64) -> i32 fails { std.os.Errno } = "sysctl";
+    @target(os: "macos")
+    priv fn sysctl(@ptr mib: [i32], namelen: u32, @ptr mut oldp: [u8], mut oldlen: u64, newp: u64, newlen: u64) -> i32 fails { std.os.Errno } = "sysctl";
+}
+
+/// `NET_RT_IFLIST2` bytes as one entry per interface, in kernel order. The messages must fill the
+/// buffer exactly: a length that is too small, or runs past the end, is `.Malformed`.
+pub fn decode_iflist2(b: [u8]) -> Vec<rv.core.NetCounters> fails { rv.core.CollectError } {
+    let out = Vec.new<rv.core.NetCounters>()
+    let at: u64 = 0
+    while at < b.len() {
+        let len = need_u16(b, at)?.to_u64()
+        if len < 4 || len > b.len() - at { fail .Malformed }
+        let msg = b[at..at + len]
+        at += len
+        if msg[DARWIN_OFF_VERSION] != DARWIN_RTM_VERSION { fail .Malformed }
+        if msg[DARWIN_OFF_TYPE] != DARWIN_RTM_IFINFO2 { continue }
+        if len < DARWIN_IFINFO2_BYTES || out.len() == MAX_INTERFACES { fail .Malformed }
+        let flags = need_u32(msg, DARWIN_OFF_FLAGS)?
+        out.push(rv.core.NetCounters {
+            name: darwin_name(msg)?
+            link: darwin_link(flags)
+            loopback: flags & DARWIN_IFF_LOOPBACK != 0
+            rx_bytes: need_u64(msg, DARWIN_OFF_IBYTES)?
+            tx_bytes: need_u64(msg, DARWIN_OFF_OBYTES)?
+        })
+    }
+    require_unique(out.view_of())?
+    out
+}
+
+/// The name in the `RTA_IFP` address of one `RTM_IFINFO2` message. Addresses with a lower bit come
+/// first, each rounded up to 4 bytes (`ROUNDUP32` in `rtsock.c`, where a zero length takes 4).
+priv fn darwin_name(msg: [u8]) -> str fails { rv.core.CollectError } {
+    let addrs = need_u32(msg, DARWIN_OFF_ADDRS)?
+    if addrs & (1u32 << DARWIN_RTAX_IFP) == 0 { fail .Malformed }
+    let at = DARWIN_IFINFO2_BYTES
+    for bit in 0..DARWIN_RTAX_IFP {
+        if addrs & (1u32 << bit) == 0 { continue }
+        if at >= msg.len() { fail .Malformed }
+        let len = msg[at].to_u64()
+        at += if len == 0 { 4 } else { (len + 3) / 4 * 4 }
+    }
+    if at + DARWIN_SDL_DATA > msg.len() { fail .Malformed }
+    let sdl_len = msg[at].to_u64()
+    let name_len = msg[at + DARWIN_SDL_NLEN].to_u64()
+    if msg[at + DARWIN_SDL_FAMILY] != DARWIN_AF_LINK.to_u8() || name_len == 0 { fail .Malformed }
+    if DARWIN_SDL_DATA + name_len > sdl_len || at + sdl_len > msg.len() { fail .Malformed }
+    unix_name(msg[at + DARWIN_SDL_DATA..at + DARWIN_SDL_DATA + name_len])
+}
+
+/// The list has flags, not a link state. An interface that is both up and running is `.Up`, the
+/// usual BSD reading of `IFF_RUNNING`. It can still be `.Up` with no cable or Wi-Fi network.
+priv fn darwin_link(flags: u32) -> rv.core.Link {
+    let both = DARWIN_IFF_UP | DARWIN_IFF_RUNNING
+    if flags & both == both { .Up } else { .Down }
+}
+
+priv fn read_darwin() -> rv.core.NetReading needs { DarwinOs } fails { rv.core.CollectError } {
+    if !(std.os.target() is .MacOs) { fail .Unsupported }
+    let mib: [i32; 6] = [DARWIN_CTL_NET, DARWIN_PF_ROUTE, 0, DARWIN_AF_LINK, DARWIN_NET_RT_IFLIST2, 0]
+    for _try in 0..4 {
+        let want: u64 = 0
+        try { let _ = DarwinOs.sysctl_size(mib, 6, 0, mut want, 0, 0)? } catch {
+            std.os.Errno { code } => fail darwin_error(code),
+        }
+        if want == 0 || want > DARWIN_LIST_CAP { fail .Malformed }
+        // Interfaces can appear between the two calls. A list that no longer fits is `ENOMEM`,
+        // never a short success, and the size is asked for again.
+        let cap = want + want / 4 + 4096
+        let buf = std.bytes.Bytes.zeroed(cap)
+        let len = cap
+        let failed: Option<i32> = try {
+            let view = buf.slice_mut(0, cap)
+            let _ = DarwinOs.sysctl(mib, 6, mut view, mut len, 0, 0)?
+            .None
+        } catch {
+            std.os.Errno { code } => .Some(code),
+        }
+        let taken = std.perf.now_ns()
+        if failed is .Some(code) {
+            if code == DARWIN_ENOMEM { continue }
+            fail darwin_error(code)
+        }
+        if len == 0 || len > cap { fail .Malformed }
+        return rv.core.NetReading { taken_ns: taken, interfaces: decode_iflist2(buf.view_of()[0..len])? }
+    }
+    fail .Os { code: DARWIN_ENOMEM.to_i64() }
+}
+
+priv fn darwin_error(code: i32) -> rv.core.CollectError {
+    if code == DARWIN_EPERM || code == DARWIN_EACCES { return .Denied }
+    if code == DARWIN_ENOENT { return .Unsupported }
+    .Os { code: code.to_i64() }
+}

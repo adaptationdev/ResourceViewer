@@ -1,0 +1,173 @@
+/// Windows counters from `GetIfTable2`, released with `FreeMibTable` on every path.
+///
+/// Sizes and offsets are `MIB_IF_ROW2` and `MIB_IF_TABLE2` in `shared/netioapi.h`, measured with
+/// `sizeof` and `offsetof` against Windows SDK 10.0.26100.0 on x64. Both structures hold only
+/// fixed-width fields, so arm64 is the same.
+///
+/// Each row also holds the adapter's physical addresses, its GUID and its network's GUID. Only the
+/// spans in `WIN_SPANS` are copied out of the system's table, so none of them reach this program.
+///
+/// Rows with the `FilterInterface` flag are left out: they are the filter drivers (WFP, QoS and
+/// others) stacked on an adapter, and they repeat its traffic. Every other row stays, including
+/// VPN, virtual and disconnected adapters.
+///
+/// The name is `Alias`, which Windows keeps unique. If two rows ever share one, all of them get
+/// ` #<InterfaceIndex>` added, so table order never decides who is who.
+namespace rv.network
+
+/// `sizeof(MIB_IF_ROW2)`.
+priv const WIN_ROW_BYTES: u64 = 1352
+/// `offsetof(MIB_IF_TABLE2, Table)`: the `ULONG` count plus padding, because rows align to 8.
+priv const WIN_TABLE_HEADER: u64 = 8
+priv const WIN_OFF_INDEX: u64 = 8
+priv const WIN_OFF_ALIAS: u64 = 28
+/// `WCHAR Alias[IF_MAX_STRING_SIZE + 1]`, 257 units.
+priv const WIN_ALIAS_BYTES: u64 = 514
+priv const WIN_OFF_TYPE: u64 = 1128
+priv const WIN_OFF_FLAGS: u64 = 1152
+priv const WIN_OFF_OPER_STATUS: u64 = 1156
+priv const WIN_OFF_IN_OCTETS: u64 = 1208
+priv const WIN_OFF_OUT_OCTETS: u64 = 1280
+/// `FilterInterface`, the second one-bit field of `InterfaceAndOperStatusFlags`.
+priv const WIN_FLAG_FILTER: u8 = 0x02
+/// `IF_TYPE_SOFTWARE_LOOPBACK` in `ipifcons.h`.
+priv const WIN_TYPE_LOOPBACK: u32 = 24
+
+/// The parts of a row this collector may copy, as offset and length.
+priv const WIN_SPANS: [(u64, u64); 7] = [
+    (WIN_OFF_INDEX, 4),
+    (WIN_OFF_ALIAS, WIN_ALIAS_BYTES),
+    (WIN_OFF_TYPE, 4),
+    (WIN_OFF_FLAGS, 1),
+    (WIN_OFF_OPER_STATUS, 4),
+    (WIN_OFF_IN_OCTETS, 8),
+    (WIN_OFF_OUT_OCTETS, 8),
+]
+
+/// Non-null pointer. `NULL` is `Option`'s `None`.
+@derive(Copy)
+@repr(transparent)
+priv struct RawPtr { priv addr: u64 }
+
+/// Foreign calls for the Windows reading.
+pub shareable extern service WinOs {
+    /// `NETIOAPI_API GetIfTable2(PMIB_IF_TABLE2 *Table)`. The system allocates the table.
+    @target(os: "windows")
+    priv fn get_if_table2(mut table: u64) -> u32 = "GetIfTable2";
+    /// `VOID FreeMibTable(PVOID Memory)`.
+    @target(os: "windows")
+    priv fn free_mib_table(table: Option<RawPtr>) = "FreeMibTable";
+    @target(os: "windows")
+    priv fn memcpy_out(@ptr mut dst: [u8], src: Option<RawPtr>, n: u64) -> Option<RawPtr> = "memcpy";
+}
+
+/// `MIB_IF_TABLE2` bytes as one entry per interface, in table order, without filter layers.
+/// The length must be the header plus exactly the rows it announces, or the table is `.Malformed`.
+pub fn decode_if_table2(b: [u8]) -> Vec<rv.core.NetCounters> fails { rv.core.CollectError } {
+    let n = need_u32(b, 0)?.to_u64()
+    if n == 0 || n > MAX_INTERFACES { fail .Malformed }
+    if b.len() != WIN_TABLE_HEADER + n * WIN_ROW_BYTES { fail .Malformed }
+    let out = Vec.new<rv.core.NetCounters>()
+    let indexes = Vec.new<u32>()
+    for i in 0..n {
+        let at = WIN_TABLE_HEADER + i * WIN_ROW_BYTES
+        let row = b[at..at + WIN_ROW_BYTES]
+        if row[WIN_OFF_FLAGS] & WIN_FLAG_FILTER != 0 { continue }
+        let index = need_u32(row, WIN_OFF_INDEX)?
+        out.push(rv.core.NetCounters {
+            name: win_alias(row[WIN_OFF_ALIAS..WIN_OFF_ALIAS + WIN_ALIAS_BYTES], index)?
+            link: win_link(need_u32(row, WIN_OFF_OPER_STATUS)?)
+            loopback: need_u32(row, WIN_OFF_TYPE)? == WIN_TYPE_LOOPBACK
+            rx_bytes: need_u64(row, WIN_OFF_IN_OCTETS)?
+            tx_bytes: need_u64(row, WIN_OFF_OUT_OCTETS)?
+        })
+        indexes.push(index)
+    }
+    split_shared_names(mut out, indexes.view_of())
+    require_unique(out.view_of())?
+    out
+}
+
+/// `IF_OPER_STATUS` in `ifdef.h`: 1 up, 2 down, 3 testing, 4 unknown, 5 dormant, 6 not present,
+/// 7 lower layer down.
+priv fn win_link(status: u32) -> rv.core.Link {
+    match status {
+        1 => .Up,
+        2 | 6 | 7 => .Down,
+        _ => .Unknown,
+    }
+}
+
+/// The alias up to its NUL. No NUL means the offset or the row is wrong. An empty alias is named
+/// after the interface index, the only other thing that identifies the row.
+priv fn win_alias(raw: [u8], index: u32) -> str fails { rv.core.CollectError } {
+    let units = Vec.new<u16>()
+    let at: u64 = 0
+    loop {
+        if at >= raw.len() { fail .Malformed }
+        let unit = need_u16(raw, at)?
+        if unit == 0 { break }
+        units.push(unit)
+        at += 2
+    }
+    if units.len() == 0 { return "interface #${index}" }
+    std.utf16.utf16_to_utf8_lossy(units.view_of())
+}
+
+priv fn split_shared_names(mut out: Vec<rv.core.NetCounters>, indexes: [u32]) {
+    let seen = std.Set.new<str>()
+    let shared = std.Set.new<str>()
+    for i in out {
+        if !seen.insert_str_view(i.name) { let _ = shared.insert_str_view(i.name) }
+    }
+    for i in 0..out.len() {
+        if shared.contains_str(out[i].name) {
+            let name = "${out[i].name} #${indexes[i]}"
+            out[i].name = name
+        }
+    }
+}
+
+priv fn read_windows() -> rv.core.NetReading needs { WinOs } fails { rv.core.CollectError } {
+    if !(std.os.target() is .Windows) { fail .Unsupported }
+    let table: u64 = 0
+    let rc = WinOs.get_if_table2(mut table)
+    let taken = std.perf.now_ns()
+    // A failed call allocates nothing.
+    if rc != 0 { fail win_error(rc) }
+    if table == 0 { fail .Malformed }
+    defer WinOs.free_mib_table(win_ptr(table))
+    let head = std.bytes.Bytes.zeroed(4)
+    win_copy(mut head, 0, table, 4)
+    let n = need_u32(head.view_of(), 0)?.to_u64()
+    if n == 0 || n > MAX_INTERFACES { fail .Malformed }
+    let bytes = std.bytes.Bytes.zeroed(WIN_TABLE_HEADER + n * WIN_ROW_BYTES)
+    bytes.put_u32_le(0, n.to_u32())
+    for i in 0..n {
+        let row = WIN_TABLE_HEADER + i * WIN_ROW_BYTES
+        for span in WIN_SPANS {
+            win_copy(mut bytes, row + span.0, table + row + span.0, span.1)
+        }
+    }
+    rv.core.NetReading { taken_ns: taken, interfaces: decode_if_table2(bytes.view_of())? }
+}
+
+/// `winerror.h`: 5 access denied, 2 file not found, 50 not supported, 1168 not found.
+priv fn win_error(rc: u32) -> rv.core.CollectError {
+    match rc {
+        5 => .Denied,
+        2 | 50 | 1168 => .Unsupported,
+        _ => .Os { code: rc.to_i64() },
+    }
+}
+
+priv fn win_ptr(addr: u64) -> Option<RawPtr> {
+    if addr == 0 { .None } else { .Some(RawPtr { addr }) }
+}
+
+/// Copies `n` bytes from the system address `src` to `dst[at..at + n]`.
+priv fn win_copy(mut dst: std.bytes.Bytes, at: u64, src: u64, n: u64) needs { WinOs } {
+    if !(std.os.target() is .Windows) { return }
+    let view = dst.slice_mut(at, at + n)
+    let _ = WinOs.memcpy_out(mut view, win_ptr(src), n)
+}

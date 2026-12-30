@@ -1,0 +1,153 @@
+/// Linux counters from `/proc/net/dev`, link state and device type from `/sys/class/net/<name>`.
+///
+/// `dev_seq_show` and `dev_seq_printf_stats` in the kernel's `net/core/net-procfs.c` print two
+/// header lines, then `"%6s: %7llu ..."` with 16 counters per interface. The first counter is
+/// received bytes and the ninth is sent bytes. Old kernels left no space after the colon, and old
+/// alias names held a colon themselves, so the name ends at the last colon of the line.
+///
+/// The name is the kernel's: unique in one network namespace. A repeated name is `.Malformed`.
+namespace rv.network
+
+/// A larger `/proc/net/dev` is refused.
+priv const LINUX_TEXT_CAP: u64 = 4_194_304
+/// `IFNAMSIZ` in `include/uapi/linux/if.h`, less the final NUL.
+priv const LINUX_NAME_MAX: u64 = 15
+priv const LINUX_FIELDS: u64 = 16
+priv const LINUX_RX_BYTES: u64 = 0
+priv const LINUX_TX_BYTES: u64 = 8
+/// `ARPHRD_LOOPBACK` in `include/uapi/linux/if_arp.h`, as `/sys/class/net/<name>/type` prints it.
+priv const LINUX_TYPE_LOOPBACK: u64 = 772
+
+/// One entry per interface line, in file order, with `link` still `.Unknown` and `loopback` false:
+/// this file holds neither. The last line must end in a newline, because a cut counter still
+/// looks like a number.
+pub fn decode_proc_net_dev(b: [u8]) -> Vec<rv.core.NetCounters> fails { rv.core.CollectError } {
+    if b.len() == 0 || b.len() > LINUX_TEXT_CAP || b[b.len() - 1] != '\n' { fail .Malformed }
+    let first = line_end(b, 0)
+    if !b[0..first].starts_with("Inter-|") { fail .Malformed }
+    if first + 1 >= b.len() { fail .Malformed }
+    let second = line_end(b, first + 1)
+    if !b[first + 1..second].starts_with(" face |bytes ") { fail .Malformed }
+    let out = Vec.new<rv.core.NetCounters>()
+    let at = second + 1
+    while at < b.len() {
+        let end = line_end(b, at)
+        if out.len() == MAX_INTERFACES { fail .Malformed }
+        out.push(dev_line(b[at..end])?)
+        at = end + 1
+    }
+    require_unique(out.view_of())?
+    out
+}
+
+/// `/sys/class/net/<name>/operstate`. The words are `operstates[]` in `net/core/net-sysfs.c`.
+/// `testing`, `dormant` and `unknown` are `.Unknown`: the contract keeps them apart from `.Down`.
+pub fn decode_operstate(b: [u8]) -> rv.core.Link {
+    let word = trim_ws(b)
+    if word.eq("up") { return .Up }
+    if word.eq("down") || word.eq("lowerlayerdown") || word.eq("notpresent") { return .Down }
+    .Unknown
+}
+
+/// `/sys/class/net/<name>/type`: whether the device is a loopback, `None` when it is no number.
+pub fn decode_loopback_type(b: [u8]) -> Option<bool> {
+    let n = parse_dec(trim_ws(b))?
+    .Some(n == LINUX_TYPE_LOOPBACK)
+}
+
+priv fn read_linux() -> rv.core.NetReading needs { std.sys.Fs } fails { rv.core.CollectError } {
+    if !(std.os.target() is .Linux) { fail .Unsupported }
+    let text = try { std.sys.Fs.read("/proc/net/dev")? } catch { e => fail io_to_collect(e) }
+    let taken = std.perf.now_ns()
+    let interfaces = decode_proc_net_dev(text.view_of())?
+    for i in 0..interfaces.len() {
+        // An interface can vanish here, and a container can hide sysfs. Its counters were read,
+        // so only the link is unknown, and the kernel's own name for the loopback device decides.
+        let link: rv.core.Link = match sys_net(interfaces[i].name, "operstate") {
+            .Some(b) => decode_operstate(b.view_of()),
+            .None => .Unknown,
+        }
+        let kind: Option<bool> = match sys_net(interfaces[i].name, "type") {
+            .Some(b) => decode_loopback_type(b.view_of()),
+            .None => .None,
+        }
+        let loopback = kind ?? (interfaces[i].name == "lo")
+        interfaces[i].link = link
+        interfaces[i].loopback = loopback
+    }
+    rv.core.NetReading { taken_ns: taken, interfaces }
+}
+
+priv fn sys_net(name: str, file: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    match try std.sys.Fs.read("/sys/class/net/${name}/${file}") {
+        .Ok(b) => .Some(b),
+        .Err(std.sys.IoError { .. }) => .None,
+    }
+}
+
+priv fn dev_line(line: [u8]) -> rv.core.NetCounters fails { rv.core.CollectError } {
+    let colon = line.len()
+    for i in 0..line.len() {
+        if line[i] == ':' { colon = i }
+    }
+    if colon == line.len() { fail .Malformed }
+    let name = trim_ws(line[0..colon])
+    if !valid_name(name) { fail .Malformed }
+    let count: u64 = 0
+    let rx: u64 = 0
+    let tx: u64 = 0
+    let i = colon + 1
+    while i < line.len() {
+        while i < line.len() && is_ws(line[i]) { i += 1 }
+        if i == line.len() { break }
+        let start = i
+        while i < line.len() && !is_ws(line[i]) { i += 1 }
+        let .Some(n) = parse_dec(line[start..i]) else { fail .Malformed }
+        if count == LINUX_RX_BYTES { rx = n }
+        if count == LINUX_TX_BYTES { tx = n }
+        count += 1
+    }
+    if count != LINUX_FIELDS { fail .Malformed }
+    rv.core.NetCounters { name: unix_name(name), rx_bytes: rx, tx_bytes: tx }
+}
+
+/// The kernel's `dev_valid_name`, less the colon rule: the name goes into a `/sys` path.
+priv fn valid_name(name: [u8]) -> bool {
+    if name.len() == 0 || name.len() > LINUX_NAME_MAX { return false }
+    if name.eq(".") || name.eq("..") { return false }
+    for c in name {
+        if c == '/' || c == 0 || is_ws(c) { return false }
+    }
+    true
+}
+
+priv fn line_end(b: [u8], at: u64) -> u64 {
+    let i = at
+    while i < b.len() && b[i] != '\n' { i += 1 }
+    i
+}
+
+priv fn is_ws(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
+priv fn trim_ws(b: [u8]) -> [u8] {
+    let s: u64 = 0
+    let e = b.len()
+    while s < e && is_ws(b[s]) { s += 1 }
+    while e > s && is_ws(b[e - 1]) { e -= 1 }
+    b[s..e]
+}
+
+/// Decimal digits only, or `None` when empty, not a number, or past 64 bits.
+priv fn parse_dec(b: [u8]) -> Option<u64> {
+    if b.len() == 0 { return .None }
+    let n: u64 = 0
+    for c in b {
+        if c < '0' || c > '9' { return .None }
+        let d = (c - '0').to_u64()
+        if n > (std.u64.MAX - d) / 10 { return .None }
+        n = n * 10 + d
+    }
+    .Some(n)
+}
