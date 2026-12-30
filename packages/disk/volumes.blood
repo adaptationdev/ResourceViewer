@@ -1,14 +1,14 @@
+/// Volumes live in their own namespace so both services can name their production layer `Live`.
 namespace rv.disk.volumes
 
-/// Live volume collector (slow lane). F00 ships a stub that is unsupported on
-/// every OS; F03 adds the readers. Volumes live in their own namespace so both
-/// services can name their production layer `Live`, per the naming guide.
-pub layer Live: rv.core.Volumes needs { std.sys.Fs } {
+/// Live volume collector (slow lane): size and free space of each local volume. A volume that
+/// cannot be read, such as an empty card reader, is left out and does not fail the others.
+pub layer Live: rv.core.Volumes needs { std.sys.Fs, rv.disk.WinOs, rv.disk.LinuxOs, rv.disk.DarwinOs } {
     fn read() -> rv.core.VolumeReading fails { rv.core.CollectError } {
         match std.os.target() {
-            .Windows => fail .Unsupported,
-            .Linux => fail .Unsupported,
-            .MacOs => fail .Unsupported,
+            .Windows => rv.disk.read_windows_volumes()?,
+            .Linux => rv.disk.read_linux_volumes()?,
+            .MacOs => rv.disk.read_darwin_volumes()?,
             .Wasm => fail .Unsupported,
         }
     }

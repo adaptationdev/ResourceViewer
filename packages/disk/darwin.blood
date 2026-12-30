@@ -1,0 +1,309 @@
+/// macOS disk counters from IOKit, and volumes from `getfsstat` plus `statfs`.
+///
+/// Counters: each `IOBlockStorageDriver` service has a `Statistics` dictionary with
+/// `Bytes (Read)` and `Bytes (Write)` (IOStorageFamily `IOBlockStorageDriver.h`). The driver sits
+/// under the whole-disk media, so partitions and APFS volumes add nothing. A disk image also has
+/// such a driver, but its traffic reaches a physical disk anyway: a driver whose
+/// `Physical Interconnect Location` is `File` is skipped. `busy_ns` is `None`, because
+/// `Total Time (Read)` and `Total Time (Write)` add up overlapping requests.
+///
+/// Ownership: `IOServiceMatching` returns a reference that `IOServiceGetMatchingServices` always
+/// consumes. The iterator, every service, every created key and every copied property are
+/// released here on every path. `CFDictionaryGetValue` lends its result, so that is not released.
+///
+/// Volumes: `getfsstat(MNT_NOWAIT)` lists the mounts without asking any file system, so a dead
+/// network mount cannot block. Its sizes come from a cache that this flag never refreshes
+/// (`getfsstat_callback` in xnu `bsd/vfs/vfs_syscalls.c`), so each kept local mount is then read
+/// with `statfs`, as `df` does. `struct statfs` is the 64-bit inode layout of xnu
+/// `bsd/sys/mount.h`, 2168 bytes.
+namespace rv.disk
+
+priv const DARWIN_KERN_SUCCESS: i32 = 0
+/// `kIORegistryIterateRecursively` and `kIORegistryIterateParents`.
+priv const DARWIN_CHILDREN: u32 = 1
+priv const DARWIN_PARENTS: u32 = 3
+priv const DARWIN_CF_UTF8: u32 = 0x08000100
+priv const DARWIN_CF_SINT64: i64 = 4
+/// More services than this is not a real machine.
+priv const DARWIN_MAX_SERVICES: u64 = 4096
+
+priv const STATFS_BYTES: u64 = 2168
+priv const STATFS_OFF_BSIZE: u64 = 0
+priv const STATFS_OFF_BLOCKS: u64 = 8
+priv const STATFS_OFF_BAVAIL: u64 = 24
+priv const STATFS_OFF_FLAGS: u64 = 64
+priv const STATFS_OFF_TYPE: u64 = 72
+priv const STATFS_TYPE_LEN: u64 = 16
+priv const STATFS_OFF_MOUNT: u64 = 88
+priv const STATFS_OFF_FROM: u64 = 1112
+priv const STATFS_PATH_LEN: u64 = 1024
+priv const DARWIN_MNT_NOWAIT: i32 = 2
+priv const DARWIN_MNT_LOCAL: u32 = 0x00001000
+priv const DARWIN_MNT_DONTBROWSE: u32 = 0x00100000
+
+/// Calls behind the macOS readings. `u64` stands for a CoreFoundation reference, 0 for `NULL`.
+pub shareable extern service DarwinOs {
+    @target(os: "macos")
+    priv fn io_service_matching(class: std.ffi.CStr) -> u64 = "IOServiceMatching";
+    @target(os: "macos")
+    priv fn io_service_get_matching_services(main_port: u32, matching: u64, mut iterator: u32) -> i32 = "IOServiceGetMatchingServices";
+    @target(os: "macos")
+    priv fn io_iterator_next(iterator: u32) -> u32 = "IOIteratorNext";
+    @target(os: "macos")
+    priv fn io_iterator_is_valid(iterator: u32) -> u32 = "IOIteratorIsValid";
+    @target(os: "macos")
+    priv fn io_object_release(object: u32) -> i32 = "IOObjectRelease";
+    @target(os: "macos")
+    priv fn io_create_property(entry: u32, key: u64, allocator: u64, options: u32) -> u64 = "IORegistryEntryCreateCFProperty";
+    @target(os: "macos")
+    priv fn io_search_property(entry: u32, plane: std.ffi.CStr, key: u64, allocator: u64, options: u32) -> u64 = "IORegistryEntrySearchCFProperty";
+    @target(os: "macos")
+    priv fn cf_release(object: u64) = "CFRelease";
+    @target(os: "macos")
+    priv fn cf_get_type_id(object: u64) -> u64 = "CFGetTypeID";
+    @target(os: "macos")
+    priv fn cf_dictionary_type() -> u64 = "CFDictionaryGetTypeID";
+    @target(os: "macos")
+    priv fn cf_number_type() -> u64 = "CFNumberGetTypeID";
+    @target(os: "macos")
+    priv fn cf_string_type() -> u64 = "CFStringGetTypeID";
+    @target(os: "macos")
+    priv fn cf_string_create(allocator: u64, text: std.ffi.CStr, encoding: u32) -> u64 = "CFStringCreateWithCString";
+    @target(os: "macos")
+    priv fn cf_string_get(string: u64, @ptr mut out: [u8], cap: i64, encoding: u32) -> u8 = "CFStringGetCString";
+    @target(os: "macos")
+    priv fn cf_dictionary_get(dictionary: u64, key: u64) -> u64 = "CFDictionaryGetValue";
+    @target(os: "macos")
+    priv fn cf_number_get(number: u64, kind: i64, mut value: i64) -> u8 = "CFNumberGetValue";
+    @target(os: "macos")
+    priv fn getfsstat(@ptr mut out: [u8], bytes: i32, flags: i32) -> i32 fails { std.os.Errno } = "getfsstat";
+    @target(os: "macos")
+    priv fn statfs(@ptr path: [u8], @ptr mut out: [u8]) -> i32 fails { std.os.Errno } = "statfs";
+}
+
+/// One `struct statfs`. `mount` is the exact bytes of the mount point.
+@derive(Eq, Show)
+pub struct DarwinMount { pub mount: Vec<u8>, pub filesystem: str, pub source: str, pub flags: u32 }
+
+/// The mounts in a `getfsstat` buffer. A length that is not a positive multiple of 2168 and a
+/// name without its NUL are `.Malformed`.
+pub fn decode_statfs_list(b: [u8]) -> Vec<DarwinMount> fails { rv.core.CollectError } {
+    if b.len() == 0 || b.len() % STATFS_BYTES != 0 { fail .Malformed }
+    let out = Vec.new<DarwinMount>()
+    for i in 0..b.len() / STATFS_BYTES {
+        out.push(decode_mount(b[i * STATFS_BYTES..(i + 1) * STATFS_BYTES])?)
+    }
+    out
+}
+
+priv fn decode_mount(b: [u8]) -> DarwinMount fails { rv.core.CollectError } {
+    let .Some(flags) = le_u32(b, STATFS_OFF_FLAGS) else { fail .Malformed }
+    DarwinMount {
+        mount: c_field(b, STATFS_OFF_MOUNT, STATFS_PATH_LEN)?.to_vec()
+        filesystem: std.text.from_utf8_lossy(c_field(b, STATFS_OFF_TYPE, STATFS_TYPE_LEN)?)
+        source: std.text.from_utf8_lossy(c_field(b, STATFS_OFF_FROM, STATFS_PATH_LEN)?)
+        flags
+    }
+}
+
+/// The volumes a user can browse on a local device. The hidden APFS volumes of the system
+/// (`Data`, `VM`, `Preboot`) share the space of `/` and are skipped with it, as are network
+/// mounts, `devfs`, automount maps and optical discs.
+pub fn is_user_volume(m: DarwinMount) -> bool {
+    if m.flags & DARWIN_MNT_LOCAL == 0 || !m.source.starts_with("/dev/") { return false }
+    if m.filesystem == "cd9660" || m.filesystem == "cddafs" { return false }
+    m.flags & DARWIN_MNT_DONTBROWSE == 0 || m.mount.view_of().eq("/")
+}
+
+/// The volume in one fresh `struct statfs`. When the record is for another mount than the one
+/// asked for, that mount was replaced or covered: `.Gone`.
+pub fn decode_statfs(expected: DarwinMount, b: [u8]) -> rv.core.Volume fails { rv.core.CollectError } {
+    if b.len() != STATFS_BYTES { fail .Malformed }
+    let now = decode_mount(b)?
+    if now.mount != expected.mount { fail .Gone }
+    let .Some(unit) = le_u32(b, STATFS_OFF_BSIZE) else { fail .Malformed }
+    let mount = std.text.from_utf8_lossy(now.mount.view_of())
+    volume_of(mount, now.filesystem, must_u64(b, STATFS_OFF_BLOCKS)?, must_u64(b, STATFS_OFF_BAVAIL)?, unit.to_u64())?
+}
+
+/// The bytes of a NUL-terminated `char[len]` field.
+priv fn c_field(b: [u8], at: u64, len: u64) -> [u8] fails { rv.core.CollectError } {
+    if at + len > b.len() { fail .Malformed }
+    let end = std.bytes.find_byte(b, at, at + len, 0)
+    if end == at + len { fail .Malformed }
+    b[at..end]
+}
+
+/// `diskN`, the BSD name of a whole disk. `disk0s1` is a slice.
+pub fn is_whole_bsd_name(name: str) -> bool {
+    if !name.starts_with("disk") || name.len() == 4 { return false }
+    for i in 4..name.len() {
+        if !is_digit(name.byte(i)) { return false }
+    }
+    true
+}
+
+fn read_darwin_disks() -> rv.core.DiskReading needs { DarwinOs } fails { rv.core.CollectError } {
+    if !(std.os.target() is .MacOs) { fail .Unsupported }
+    let services = darwin_services()?
+    defer darwin_release(services)
+    // Names first: they are slower, and only the counters should sit next to the timestamp.
+    let names = Vec.new<Option<str>>()
+    for s in services { names.push(darwin_disk_name(s)) }
+    let results = Vec.new<Result<rv.core.DiskCounters, rv.core.CollectError>>()
+    for i in 0..services.len() {
+        if names[i] is .Some(name) { results.push(try darwin_disk(services[i], name)) }
+    }
+    let taken = std.perf.now_ns()
+    rv.core.DiskReading { taken_ns: taken, devices: keep_readable(move results)? }
+}
+
+/// Every block storage driver, each with a reference the caller releases.
+priv fn darwin_services() -> Vec<u32> needs { DarwinOs } fails { rv.core.CollectError } {
+    if !(std.os.target() is .MacOs) { fail .Unsupported }
+    for _try in 0..4 {
+        let matching = DarwinOs.io_service_matching(c"IOBlockStorageDriver")
+        if matching == 0 { fail .Unsupported }
+        let iterator: u32 = 0
+        // Port 0 is MACH_PORT_NULL, which IOKit takes as the default port.
+        let kr = DarwinOs.io_service_get_matching_services(0, matching, mut iterator)
+        if kr != DARWIN_KERN_SUCCESS { fail .Os { code: kr.to_i64() } }
+        if iterator == 0 { fail .Unsupported }
+        defer { let _ = DarwinOs.io_object_release(iterator) }
+        let out = Vec.new<u32>()
+        while out.len() < DARWIN_MAX_SERVICES {
+            let s = DarwinOs.io_iterator_next(iterator)
+            if s == 0 { break }
+            out.push(s)
+        }
+        // The iterator also stops early when the registry changes under it.
+        if DarwinOs.io_iterator_is_valid(iterator) != 0 { return out }
+        darwin_release(out)
+    }
+    fail .Gone
+}
+
+priv fn darwin_release(services: Vec<u32>) needs { DarwinOs } {
+    if !(std.os.target() is .MacOs) { return }
+    for s in services { let _ = DarwinOs.io_object_release(s) }
+}
+
+/// The BSD name of the whole disk above a driver. `None` for a drive with no media and for a
+/// disk image. The search visits the driver's own media before its slices.
+priv fn darwin_disk_name(service: u32) -> Option<str> needs { DarwinOs } {
+    if !(std.os.target() is .MacOs) { return .None }
+    if darwin_is_file(service) { return .None }
+    let value = darwin_search(service, c"BSD Name", DARWIN_CHILDREN)
+    if value == 0 { return .None }
+    defer DarwinOs.cf_release(value)
+    let name = darwin_string(value)?
+    if is_whole_bsd_name(name) { .Some(name) } else { .None }
+}
+
+/// Whether the device below a driver is a file, as for a mounted disk image.
+priv fn darwin_is_file(service: u32) -> bool needs { DarwinOs } {
+    if !(std.os.target() is .MacOs) { return false }
+    let dict = darwin_search(service, c"Protocol Characteristics", DARWIN_PARENTS)
+    if dict == 0 { return false }
+    defer DarwinOs.cf_release(dict)
+    if DarwinOs.cf_get_type_id(dict) != DarwinOs.cf_dictionary_type() { return false }
+    let key = DarwinOs.cf_string_create(0, c"Physical Interconnect Location", DARWIN_CF_UTF8)
+    if key == 0 { return false }
+    defer DarwinOs.cf_release(key)
+    let value = DarwinOs.cf_dictionary_get(dict, key)
+    if value == 0 { return false }
+    if darwin_string(value) is .Some(s) { s == "File" } else { false }
+}
+
+/// A copied property of a service or of the entries around it, or 0. The caller releases it.
+priv fn darwin_search(service: u32, name: std.ffi.CStr, options: u32) -> u64 needs { DarwinOs } {
+    if !(std.os.target() is .MacOs) { return 0 }
+    let key = DarwinOs.cf_string_create(0, name, DARWIN_CF_UTF8)
+    if key == 0 { return 0 }
+    defer DarwinOs.cf_release(key)
+    DarwinOs.io_search_property(service, c"IOService", key, 0, options)
+}
+
+/// The text of a CFString, or `None` for another type and for text over 255 bytes.
+priv fn darwin_string(value: u64) -> Option<str> needs { DarwinOs } {
+    if !(std.os.target() is .MacOs) { return .None }
+    if DarwinOs.cf_get_type_id(value) != DarwinOs.cf_string_type() { return .None }
+    let buf = std.bytes.Bytes.zeroed(256)
+    let view = buf.slice_mut(0, 256)
+    if DarwinOs.cf_string_get(value, mut view, 256, DARWIN_CF_UTF8) == 0 { return .None }
+    let end = std.bytes.find_byte(buf.view_of(), 0, 256, 0)
+    .Some(std.text.from_utf8_lossy(buf.view_of()[0..end]))
+}
+
+priv fn darwin_disk(service: u32, name: str) -> rv.core.DiskCounters needs { DarwinOs } fails { rv.core.CollectError } {
+    if !(std.os.target() is .MacOs) { fail .Unsupported }
+    let key = DarwinOs.cf_string_create(0, c"Statistics", DARWIN_CF_UTF8)
+    if key == 0 { fail .Unsupported }
+    defer DarwinOs.cf_release(key)
+    let stats = DarwinOs.io_create_property(service, key, 0, 0)
+    // The driver is gone, or it keeps no statistics.
+    if stats == 0 { fail .Gone }
+    defer DarwinOs.cf_release(stats)
+    if DarwinOs.cf_get_type_id(stats) != DarwinOs.cf_dictionary_type() { fail .Malformed }
+    rv.core.DiskCounters {
+        name: name.clone()
+        read_bytes: darwin_counter(stats, c"Bytes (Read)")?
+        write_bytes: darwin_counter(stats, c"Bytes (Write)")?
+        busy_ns: .None
+    }
+}
+
+/// One number of a `Statistics` dictionary. A missing key is `.Unsupported`, never 0.
+priv fn darwin_counter(stats: u64, name: std.ffi.CStr) -> u64 needs { DarwinOs } fails { rv.core.CollectError } {
+    if !(std.os.target() is .MacOs) { fail .Unsupported }
+    let key = DarwinOs.cf_string_create(0, name, DARWIN_CF_UTF8)
+    if key == 0 { fail .Unsupported }
+    defer DarwinOs.cf_release(key)
+    let number = DarwinOs.cf_dictionary_get(stats, key)
+    if number == 0 { fail .Unsupported }
+    if DarwinOs.cf_get_type_id(number) != DarwinOs.cf_number_type() { fail .Malformed }
+    let value: i64 = 0
+    if DarwinOs.cf_number_get(number, DARWIN_CF_SINT64, mut value) == 0 || value < 0 { fail .Malformed }
+    value.to_u64()
+}
+
+fn read_darwin_volumes() -> rv.core.VolumeReading needs { DarwinOs } fails { rv.core.CollectError } {
+    if !(std.os.target() is .MacOs) { fail .Unsupported }
+    // On Intel the plain symbols fill the old 32-bit inode struct, and the 64-bit names do not
+    // exist on Apple silicon. Reading the wrong layout would invent sizes.
+    if !(std.os.host_cpu() is .Aarch64) { fail .Unsupported }
+    let list = darwin_mounts()?
+    let results = Vec.new<Result<rv.core.Volume, rv.core.CollectError>>()
+    for m in decode_statfs_list(list.view_of())? {
+        if is_user_volume(m) { results.push(try darwin_volume(m)) }
+    }
+    rv.core.VolumeReading { volumes: keep_readable(move results)? }
+}
+
+/// The whole `getfsstat` list. A full buffer may have been cut short, so it is read again with
+/// a larger one until a slot stays free.
+priv fn darwin_mounts() -> std.bytes.Bytes needs { DarwinOs } fails { rv.core.CollectError } {
+    if !(std.os.target() is .MacOs) { fail .Unsupported }
+    let slots: u64 = 64
+    while slots <= 16384 {
+        let bytes = slots * STATFS_BYTES
+        let buf = std.bytes.Bytes.zeroed(bytes)
+        let view = buf.slice_mut(0, bytes)
+        let n = try { DarwinOs.getfsstat(mut view, bytes.to_i32(), DARWIN_MNT_NOWAIT)? } catch { std.os.Errno { code } => fail errno_to_collect(code) }
+        if n.to_u64() < slots {
+            buf.truncate(n.to_u64() * STATFS_BYTES)
+            return buf
+        }
+        slots *= 4
+    }
+    fail .Malformed
+}
+
+priv fn darwin_volume(m: DarwinMount) -> rv.core.Volume needs { DarwinOs } fails { rv.core.CollectError } {
+    if !(std.os.target() is .MacOs) { fail .Unsupported }
+    let path = c_path(m.mount.view_of())
+    let buf = std.bytes.Bytes.zeroed(STATFS_BYTES)
+    let view = buf.slice_mut(0, STATFS_BYTES)
+    try { let _ = DarwinOs.statfs(path.view_of(), mut view)? } catch { std.os.Errno { code } => fail errno_to_collect(code) }
+    decode_statfs(m, buf.view_of())?
+}

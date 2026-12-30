@@ -1,0 +1,254 @@
+/// Windows disk counters and volumes, both without administrator rights.
+///
+/// Counters: `\\.\PhysicalDriveN` is opened with zero desired access, used only for
+/// `IOCTL_DISK_PERFORMANCE` (`FILE_ANY_ACCESS`), and closed. The reply is `DISK_PERFORMANCE`,
+/// 88 bytes. Offsets, constants and prototypes are from `winioctl.h`, `fileapi.h` and
+/// `errhandlingapi.h` of Windows SDK 10.0.26100.
+///
+/// The query switches counting on for a disk if it was off. This package never sends
+/// `IOCTL_DISK_PERFORMANCE_OFF`: see "Performance counting" in README.md.
+///
+/// `busy_ns` is `None`. `ReadTime` and `WriteTime` add up overlapping requests, and
+/// `QueryTime - IdleTime` moves backwards on an idle disk, so neither is a busy counter.
+namespace rv.disk
+
+/// `CTL_CODE(IOCTL_DISK_BASE, 0x0008, METHOD_BUFFERED, FILE_ANY_ACCESS)`, base 7.
+priv const WIN_IOCTL_DISK_PERFORMANCE: u32 = 0x00070020
+/// `sizeof(DISK_PERFORMANCE)`, with 4 bytes of tail padding.
+priv const WIN_PERF_BYTES: u64 = 88
+priv const WIN_OFF_BYTES_READ: u64 = 0
+priv const WIN_OFF_BYTES_WRITTEN: u64 = 8
+priv const WIN_INVALID_HANDLE: u64 = 0xFFFFFFFFFFFFFFFF
+/// `FILE_SHARE_READ | FILE_SHARE_WRITE`.
+priv const WIN_SHARE_READ_WRITE: u32 = 3
+priv const WIN_OPEN_EXISTING: u32 = 3
+priv const WIN_DRIVE_REMOVABLE: u32 = 2
+priv const WIN_DRIVE_FIXED: u32 = 3
+/// A drive with no media returns an error instead of showing a dialog.
+priv const WIN_SEM_FAILCRITICALERRORS: u32 = 1
+priv const WIN_ERROR_INSUFFICIENT_BUFFER: u32 = 122
+/// `MAX_PATH + 1`, the size `GetVolumeInformationW` documents for the file system name.
+priv const WIN_FS_NAME_UNITS: u64 = 261
+/// Largest device-name list that is accepted, in UTF-16 units.
+priv const WIN_NAMES_CAP: u64 = 1_048_576
+
+/// Foreign calls for the Windows readings. A `u64` parameter named `no_*` is a pointer that
+/// is always passed as `NULL`.
+pub shareable extern service WinOs {
+    @target(os: "windows")
+    priv fn get_last_error() -> u32 = "GetLastError";
+    @target(os: "windows")
+    priv fn create_file_w(@ptr name: [u16], access: u32, share: u32, no_security: u64, disposition: u32, flags: u32, no_template: u64) -> u64 = "CreateFileW";
+    @target(os: "windows")
+    priv fn close_handle(handle: u64) -> i32 = "CloseHandle";
+    @target(os: "windows")
+    priv fn device_io_control(
+        handle: u64,
+        code: u32,
+        no_input: u64,
+        input_len: u32,
+        @ptr mut out: [u8],
+        out_len: u32,
+        mut returned: u32,
+        no_overlapped: u64,
+    ) -> i32 = "DeviceIoControl";
+    @target(os: "windows")
+    priv fn query_dos_device_w(@ptr name: Option<[u16]>, @ptr mut out: [u16], cap: u32) -> u32 = "QueryDosDeviceW";
+    @target(os: "windows")
+    priv fn get_logical_drives() -> u32 = "GetLogicalDrives";
+    @target(os: "windows")
+    priv fn get_drive_type_w(@ptr root: [u16]) -> u32 = "GetDriveTypeW";
+    @target(os: "windows")
+    priv fn get_disk_free_space_ex_w(@ptr root: [u16], mut available: u64, mut total: u64, mut free: u64) -> i32 = "GetDiskFreeSpaceExW";
+    @target(os: "windows")
+    priv fn get_volume_information_w(
+        @ptr root: [u16],
+        no_label: u64,
+        label_cap: u32,
+        no_serial: u64,
+        no_max_component: u64,
+        no_flags: u64,
+        @ptr mut filesystem: [u16],
+        filesystem_cap: u32,
+    ) -> i32 = "GetVolumeInformationW";
+    @target(os: "windows")
+    priv fn get_thread_error_mode() -> u32 = "GetThreadErrorMode";
+    @target(os: "windows")
+    priv fn set_thread_error_mode(mode: u32, mut previous: u32) -> i32 = "SetThreadErrorMode";
+}
+
+/// One `DISK_PERFORMANCE` as the counters of the disk called `name`. Any other length and a
+/// negative counter are `.Malformed`.
+pub fn decode_disk_performance(name: str, b: [u8]) -> rv.core.DiskCounters fails { rv.core.CollectError } {
+    if b.len() != WIN_PERF_BYTES { fail .Malformed }
+    rv.core.DiskCounters {
+        name: name.clone()
+        read_bytes: must_counter(b, WIN_OFF_BYTES_READ)?
+        write_bytes: must_counter(b, WIN_OFF_BYTES_WRITTEN)?
+        busy_ns: .None
+    }
+}
+
+/// The disk numbers in a `QueryDosDeviceW` name list, in ascending order. Numbers can have
+/// holes after a disk is unplugged. The list is NUL-terminated names ended by an empty name;
+/// a list without that end was cut short and is `.Malformed`.
+pub fn decode_physical_drives(units: [u16]) -> Vec<u32> fails { rv.core.CollectError } {
+    let out = Vec.new<u32>()
+    let at: u64 = 0
+    while true {
+        let end = at
+        while end < units.len() && units[end] != 0 { end += 1 }
+        if end >= units.len() { fail .Malformed }
+        if end == at { break }
+        if drive_number(units[at..end]) is .Some(n) { out.push(n) }
+        at = end + 1
+    }
+    out.sort()
+    out
+}
+
+/// `N` when the whole name is `PhysicalDriveN`.
+priv fn drive_number(name: [u16]) -> Option<u32> {
+    let prefix = "PhysicalDrive"
+    if name.len() <= prefix.len() || name.len() > prefix.len() + 9 { return .None }
+    for i in 0..prefix.len() {
+        if name[i] != prefix.byte(i).to_u16() { return .None }
+    }
+    let n: u32 = 0
+    for i in prefix.len()..name.len() {
+        if name[i] < 48 || name[i] > 57 { return .None }
+        n = n * 10 + (name[i] - 48).to_u32()
+    }
+    .Some(n)
+}
+
+/// Text up to the first NUL.
+pub fn decode_wide(units: [u16]) -> str {
+    let n: u64 = 0
+    while n < units.len() && units[n] != 0 { n += 1 }
+    std.utf16.utf16_to_utf8_lossy(units[0..n])
+}
+
+/// Whether a drive letter's device is another name for a folder, as `subst` makes. The space
+/// already belongs to the volume that holds the folder.
+pub fn is_substituted(target: str) -> bool {
+    target.starts_with("\\??\\")
+}
+
+/// A Win32 error for one disk or volume. "Not found" and "no media" are `.Gone`; a device
+/// without this query is `.Unsupported`.
+pub fn win_error(code: u32) -> rv.core.CollectError {
+    match code {
+        // ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_NOT_READY,
+        // ERROR_DEV_NOT_EXIST, ERROR_NO_SUCH_DEVICE, ERROR_NO_MEDIA_IN_DRIVE,
+        // ERROR_DEVICE_NOT_CONNECTED
+        2 | 3 | 21 | 55 | 433 | 1112 | 1167 => .Gone,
+        // ERROR_ACCESS_DENIED
+        5 => .Denied,
+        // ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED
+        1 | 50 => .Unsupported,
+        _ => .Os { code: code.to_i64() },
+    }
+}
+
+priv fn wide_z(s: str) -> Vec<u16> {
+    let v = std.utf16.utf8_to_utf16(s)
+    v.push(0)
+    v
+}
+
+fn read_windows_disks() -> rv.core.DiskReading needs { WinOs } fails { rv.core.CollectError } {
+    if !(std.os.target() is .Windows) { fail .Unsupported }
+    let names = win_dos_names(.None)?
+    let results = Vec.new<Result<rv.core.DiskCounters, rv.core.CollectError>>()
+    for n in decode_physical_drives(names.view_of())? {
+        results.push(try win_disk(n))
+    }
+    let taken = std.perf.now_ns()
+    rv.core.DiskReading { taken_ns: taken, devices: keep_readable(move results)? }
+}
+
+/// The counters of `\\.\PhysicalDriveN`. Zero desired access: the handle cannot read or write
+/// the disk. It is closed on every path.
+priv fn win_disk(n: u32) -> rv.core.DiskCounters needs { WinOs } fails { rv.core.CollectError } {
+    if !(std.os.target() is .Windows) { fail .Unsupported }
+    let path = wide_z("\\\\.\\PhysicalDrive${n}")
+    let handle = WinOs.create_file_w(path.view_of(), 0, WIN_SHARE_READ_WRITE, 0, WIN_OPEN_EXISTING, 0, 0)
+    if handle == WIN_INVALID_HANDLE { fail win_error(WinOs.get_last_error()) }
+    defer { let _ = WinOs.close_handle(handle) }
+    let buf = std.bytes.Bytes.zeroed(WIN_PERF_BYTES)
+    let returned: u32 = 0
+    let view = buf.slice_mut(0, WIN_PERF_BYTES)
+    let ok = WinOs.device_io_control(handle, WIN_IOCTL_DISK_PERFORMANCE, 0, 0, mut view, WIN_PERF_BYTES.to_u32(), mut returned, 0)
+    if ok == 0 { fail win_error(WinOs.get_last_error()) }
+    if returned.to_u64() > WIN_PERF_BYTES { fail .Malformed }
+    decode_disk_performance("PhysicalDrive${n}", buf.view_of()[0..returned.to_u64()])?
+}
+
+/// `QueryDosDeviceW`: every device name for `None`, or the targets of one name. The buffer
+/// grows until the whole answer fits.
+priv fn win_dos_names(name: Option<[u16]>) -> Vec<u16> needs { WinOs } fails { rv.core.CollectError } {
+    if !(std.os.target() is .Windows) { fail .Unsupported }
+    let cap: u64 = if name is .Some(_) { 512 } else { 16384 }
+    while cap <= WIN_NAMES_CAP {
+        let buf = std.Vec.filled(cap, 0u16)
+        let view = buf.view_of_mut()
+        let n = WinOs.query_dos_device_w(name, mut view, cap.to_u32())
+        if n != 0 {
+            buf.truncate(n.to_u64())
+            return buf
+        }
+        let code = WinOs.get_last_error()
+        if code != WIN_ERROR_INSUFFICIENT_BUFFER { fail win_error(code) }
+        cap *= 4
+    }
+    fail .Malformed
+}
+
+/// Fixed and removable drive letters. Network drives, optical drives, RAM disks and
+/// substituted folders are skipped before anything is read from them.
+fn read_windows_volumes() -> rv.core.VolumeReading needs { WinOs } fails { rv.core.CollectError } {
+    if !(std.os.target() is .Windows) { fail .Unsupported }
+    let drives = WinOs.get_logical_drives()
+    if drives == 0 { fail win_error(WinOs.get_last_error()) }
+    let old_mode = WinOs.get_thread_error_mode()
+    let replaced: u32 = 0
+    if WinOs.set_thread_error_mode(old_mode | WIN_SEM_FAILCRITICALERRORS, mut replaced) == 0 {
+        // Without the mode an empty drive could show a dialog, so nothing is read.
+        fail win_error(WinOs.get_last_error())
+    }
+    defer {
+        let ours: u32 = 0
+        let _ = WinOs.set_thread_error_mode(old_mode, mut ours)
+    }
+    let results = Vec.new<Result<rv.core.Volume, rv.core.CollectError>>()
+    let seen = Set.new<str>()
+    for i in 0..26 {
+        if (drives >> i.to_u32()) & 1 == 0 { continue }
+        let letter = std.text.from_utf8_lossy([(65 + i).to_u8()])
+        let root = wide_z("${letter}:\\")
+        let kind = WinOs.get_drive_type_w(root.view_of())
+        if kind != WIN_DRIVE_FIXED && kind != WIN_DRIVE_REMOVABLE { continue }
+        let name = wide_z("${letter}:")
+        let units = try { win_dos_names(.Some(name.view_of()))? } catch { e => { results.push(.Err(e)); continue } }
+        let target = decode_wide(units.view_of())
+        if is_substituted(target) || !seen.insert(target.clone()) { continue }
+        results.push(try win_volume("${letter}:\\", root.view_of()))
+    }
+    rv.core.VolumeReading { volumes: keep_readable(move results)? }
+}
+
+/// Size, space available to this user, and file system. The volume label is not requested.
+priv fn win_volume(mount: str, root: [u16]) -> rv.core.Volume needs { WinOs } fails { rv.core.CollectError } {
+    if !(std.os.target() is .Windows) { fail .Unsupported }
+    let available: u64 = 0
+    let total: u64 = 0
+    let free: u64 = 0
+    if WinOs.get_disk_free_space_ex_w(root, mut available, mut total, mut free) == 0 { fail win_error(WinOs.get_last_error()) }
+    let fs = std.Vec.filled(WIN_FS_NAME_UNITS, 0u16)
+    let view = fs.view_of_mut()
+    if WinOs.get_volume_information_w(root, 0, 0, 0, 0, 0, mut view, WIN_FS_NAME_UNITS.to_u32()) == 0 {
+        fail win_error(WinOs.get_last_error())
+    }
+    volume_of(mount, decode_wide(fs.view_of()), total, available, 1)?
+}

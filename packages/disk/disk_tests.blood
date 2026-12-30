@@ -1,11 +1,339 @@
 namespace rv.disk
 
-test "stubs are unsupported on every OS" {
-    provide { std.sys.Fs.Empty, rv.disk.Live, rv.disk.volumes.Live } {
-        // The stubs never read anything: every OS answers `.Unsupported`, never a fake value.
-        let activity: Option<rv.core.CollectError> = try { let _ = rv.core.Disk.read()?; .None } catch { e => .Some(e) }
-        assert activity is .Some(.Unsupported)
-        let volumes: Option<rv.core.CollectError> = try { let _ = rv.core.Volumes.read()?; .None } catch { e => .Some(e) }
-        assert volumes is .Some(.Unsupported)
+// Fixtures use made-up devices. Offsets are written out here on purpose, from the headers
+// named in each reader, so a wrong constant in a decoder fails instead of agreeing with itself.
+
+priv fn bytes_of(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    b
+}
+
+priv fn disk(name: str, read_bytes: u64, write_bytes: u64, busy_ms: u64) -> rv.core.DiskCounters {
+    rv.core.DiskCounters { name: name.clone(), read_bytes, write_bytes, busy_ns: .Some(busy_ms * 1_000_000) }
+}
+
+/// A diskstats line with only sectors read, sectors written and busy time set.
+priv fn stat_line(name: str, sectors_read: u64, sectors_written: u64, busy_ms: u64) -> str {
+    "   8       0 ${name} 1 2 ${sectors_read} 4 5 6 ${sectors_written} 8 9 ${busy_ms} 11 12 13 14 15 16 17\n"
+}
+
+test "one failed entry is dropped and only a fully failed reading fails" {
+    let mixed: Vec<Result<u64, rv.core.CollectError>> = [.Err(.Denied), .Ok(7), .Err(.Gone), .Ok(9)]
+    assert keep_readable(move mixed)? == [7u64, 9]
+    let none: Vec<Result<u64, rv.core.CollectError>> = [.Err(.Denied), .Err(.Gone)]
+    assert (try keep_readable(move none)) is .Err(.Denied)
+    assert (try keep_readable(Vec.new<Result<u64, rv.core.CollectError>>())) is .Err(.Unsupported)
+}
+
+test "a volume needs a real size" {
+    let v = volume_of("/data", "ext4", 100, 40, 4096)?
+    assert v == rv.core.Volume { mount: "/data", filesystem: "ext4", total: 409600, available: 163840 }
+    assert volume_of("/full", "ext4", 100, 0, 4096)?.available == 0
+    assert (try volume_of("/data", "ext4", 0, 0, 4096)) is .Err(.Malformed)
+    assert (try volume_of("/data", "ext4", 100, 40, 0)) is .Err(.Malformed)
+    assert (try volume_of("/data", "ext4", 100, 101, 4096)) is .Err(.Malformed)
+    assert (try volume_of("/data", "", 100, 40, 4096)) is .Err(.Malformed)
+    assert (try volume_of("/data", "ext4", 0x10000000000000, 40, 4096)) is .Err(.Malformed)
+}
+
+test "linux diskstats counts 512-byte sectors of whole disks" {
+    // The kernel's own column order, with every column different.
+    let text = "   8       0 sda 101 102 2000 104 105 106 4000 108 109 7000 111 112 113 114 115 116 117\n   8       1 sda1 1 0 1000 1 1 0 1000 1 0 1 1 0 0 0 0 0 0\n 259       0 nvme0n1 1 2 30 4 5 6 70 8 9 100 11 12 13 14 15 16 17\n 259       1 nvme0n1p1 1 2 30 4 5 6 70 8 9 100 11 12 13 14 15 16 17\n"
+    let d = decode_diskstats(bytes_of(text).view_of())?
+    assert d == [disk("sda", 1_024_000, 2_048_000, 7000), disk("nvme0n1", 15_360, 35_840, 100)]
+}
+
+test "linux diskstats accepts the 14 columns of older kernels" {
+    let d = decode_diskstats(bytes_of("   8       0 sda 1 2 10 4 5 6 20 8 9 30 11\n").view_of())?
+    assert d == [disk("sda", 5120, 10_240, 30)]
+    assert (try decode_diskstats(bytes_of("   8       0 sda 1 2 10 4 5 6 20 8 9 30\n").view_of())) is .Err(.Malformed)
+}
+
+test "linux diskstats skips partitions, memory devices and stacked devices" {
+    let text = ""
+    for n in [
+        "loop0", "loop10", "ram0", "zram0", "dm-0", "md127", "md_d0", "bcache0", "drbd1",
+        "sda", "sda1", "sda12", "sdaa", "sdaa3", "vda", "vda2", "xvda1", "sr0",
+        "mmcblk0", "mmcblk0p1", "mmcblk0boot0", "nvme10n1", "nvme10n1p15", "nvme1n1", "nbd0", "nbd0p1",
+    ] {
+        text.push(stat_line(n, 1, 1, 1))
+    }
+    let names = Vec.new<str>()
+    for d in decode_diskstats(bytes_of(text).view_of())? { names.push(d.name.clone()) }
+    // `xvda1` stays: some virtual machines attach a disk under that name, with no `xvda`.
+    assert names == ["sda", "sdaa", "vda", "xvda1", "sr0", "mmcblk0", "mmcblk0boot0", "nvme10n1", "nvme1n1", "nbd0"]
+}
+
+test "linux nvme multipath is counted on its paths, not twice" {
+    let text = "${stat_line("nvme0c0n1", 10, 20, 1)}${stat_line("nvme0c1n1", 30, 40, 2)}${stat_line("nvme0n1", 40, 60, 3)}${stat_line("nvme0n1p1", 40, 60, 3)}${stat_line("nvme1n1", 1, 2, 4)}"
+    let d = decode_diskstats(bytes_of(text).view_of())?
+    assert d == [disk("nvme0c0n1", 5120, 10_240, 1), disk("nvme0c1n1", 15_360, 20_480, 2), disk("nvme1n1", 512, 1024, 4)]
+}
+
+test "linux diskstats refuses empty, cut-short and corrupt text" {
+    assert (try decode_diskstats(bytes_of("").view_of())) is .Err(.Malformed)
+    let whole = stat_line("sda", 1, 2, 3)
+    // Cut inside the last number, where the columns still look complete.
+    assert (try decode_diskstats(bytes_of(whole[0..whole.len() - 1]).view_of())) is .Err(.Malformed)
+    assert (try decode_diskstats(bytes_of("   8       0 sda 1 2 x 4 5 6 7 8 9 10 11\n").view_of())) is .Err(.Malformed)
+    assert (try decode_diskstats(bytes_of("   8       0 sda 1 2 -3 4 5 6 7 8 9 10 11\n").view_of())) is .Err(.Malformed)
+    // 2^55 sectors do not fit in 64-bit bytes.
+    assert (try decode_diskstats(bytes_of(stat_line("sda", 36028797018963968, 1, 1)).view_of())) is .Err(.Malformed)
+    assert (try decode_diskstats(bytes_of("${whole}${whole}").view_of())) is .Err(.Malformed)
+    let only_loop = decode_diskstats(bytes_of(stat_line("loop0", 1, 2, 3)).view_of())?
+    assert only_loop.len() == 0
+}
+
+priv fn mounts(text: str) -> Vec<str> fails { rv.core.CollectError } {
+    let out = Vec.new<str>()
+    for m in decode_mountinfo(bytes_of(text).view_of())? {
+        out.push("${std.text.from_utf8_lossy(m.path.view_of())} ${m.filesystem}")
+    }
+    out
+}
+
+test "linux mountinfo keeps local file systems only" {
+    // The root line comes after the mounts inside it, as it does when an initramfs moved them.
+    let text = "22 28 0:21 / /proc rw,nosuid shared:12 - proc proc rw\n24 28 0:5 / /dev rw shared:2 - devtmpfs udev rw\n28 1 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw\n40 28 8:1 / /boot/efi rw - vfat /dev/sda1 rw\n41 28 0:50 / /mnt/nas rw - nfs4 server.example:/export rw\n42 28 0:51 / /mnt/share rw - cifs //server.example/share rw\n43 28 0:52 / /mnt/ssh rw - fuse.sshfs user@server.example:/ rw\n44 28 0:53 / /run rw - tmpfs tmpfs rw\n45 28 7:0 / /snap/app/1 ro - squashfs /dev/loop0 ro\n46 28 0:54 / /auto rw - autofs systemd-1 rw\n47 28 8:17 / /media/usb rw shared:3 master:4 propagate_from:5 - fuseblk /dev/sdb1 rw\n"
+    assert mounts(text)? == ["/ ext4", "/boot/efi vfat", "/media/usb fuseblk"]
+}
+
+test "linux mountinfo decodes octal escapes in paths" {
+    let text = "28 1 8:2 / / rw - ext4 /dev/sda2 rw\n30 28 8:33 / /media/My\\040Disk\\011a\\012b\\134c\\303\\251 rw - ext4 /dev/sdc1 rw\n"
+    let m = decode_mountinfo(bytes_of(text).view_of())?
+    assert m.len() == 2
+    assert m[1].path.view_of().eq("/media/My Disk\ta\nb\\cé")
+}
+
+test "linux mountinfo lists a device once, at its shortest path" {
+    let text = "28 1 0:30 /@ / rw - btrfs /dev/sda2 rw,subvol=/@\n29 28 0:30 /@home /home rw - btrfs /dev/sda2 rw\n50 28 8:17 /sub /srv/very/deep/bind rw - xfs /dev/sdb1 rw\n51 28 8:17 / /srv/data rw - xfs /dev/sdb1 rw\n52 28 8:17 /x /srv/datb rw - xfs /dev/sdb1 rw\n"
+    assert mounts(text)? == ["/ btrfs", "/srv/data xfs"]
+}
+
+test "linux mountinfo drops a mount that another one covers" {
+    let root = "28 1 8:2 / / rw - ext4 /dev/sda2 rw\n"
+    // A dead network share mounted on the same path: asking for that path could block.
+    assert mounts("${root}30 28 8:17 / /data rw - ext4 /dev/sdb1 rw\n31 30 0:60 / /data rw - nfs4 server.example:/x rw\n")? == ["/ ext4"]
+    // Mounted over a folder above it, listed before or after.
+    assert mounts("${root}30 28 8:17 / /mnt/usb rw - ext4 /dev/sdb1 rw\n31 28 0:60 / /mnt rw - nfs4 server.example:/x rw\n")? == ["/ ext4"]
+    assert mounts("${root}29 28 0:60 / /mnt rw - tmpfs t rw\n30 28 8:17 / /mnt/usb rw - ext4 /dev/sdb1 rw\n")? == ["/ ext4"]
+    // Mounted inside the other mount, so it is visible.
+    assert mounts("${root}29 28 0:60 / /mnt rw - tmpfs t rw\n30 29 8:17 / /mnt/usb rw - ext4 /dev/sdb1 rw\n")? == ["/ ext4", "/mnt/usb ext4"]
+    // A neighbour that only shares the first letters covers nothing.
+    assert mounts("${root}29 28 0:60 / /mnt/us rw - tmpfs t rw\n30 28 8:17 / /mnt/usb rw - ext4 /dev/sdb1 rw\n")? == ["/ ext4", "/mnt/usb ext4"]
+    // The initial rootfs lies under the real root.
+    assert mounts("1 1 0:2 / / rw - rootfs rootfs rw\n28 1 8:2 / / rw - ext4 /dev/sda2 rw\n")? == ["/ ext4"]
+    // Below a mount that is itself covered.
+    assert mounts("${root}29 28 8:33 / /a rw - xfs /dev/sdc1 rw\n30 29 8:17 / /a/b rw - ext4 /dev/sdb1 rw\n31 29 0:60 / /a rw - tmpfs t rw\n")? == ["/ ext4"]
+}
+
+test "linux mountinfo accepts a mount with an empty source" {
+    let text = "28 1 8:2 / / rw - ext4 /dev/sda2 rw\n30 28 0:60 / /tmp/x rw - tmpfs  rw\n"
+    assert mounts(text)? == ["/ ext4"]
+}
+
+test "linux mountinfo refuses empty, cut-short and corrupt text" {
+    assert (try decode_mountinfo(bytes_of("").view_of())) is .Err(.Malformed)
+    assert (try decode_mountinfo(bytes_of("28 1 8:2 / / rw - ext4 /dev/sda2 r").view_of())) is .Err(.Malformed)
+    assert (try decode_mountinfo(bytes_of("28 1 8:2 / / rw shared:1 ext4 /dev/sda2 rw\n").view_of())) is .Err(.Malformed)
+    assert (try decode_mountinfo(bytes_of("x 1 8:2 / / rw - ext4 /dev/sda2 rw\n").view_of())) is .Err(.Malformed)
+}
+
+test "linux statvfs uses the fragment size and the space open to users" {
+    let b = std.bytes.Bytes.zeroed(112)
+    b.put_u64_le(0, 65536)
+    b.put_u64_le(8, 4096)
+    b.put_u64_le(16, 1000)
+    b.put_u64_le(24, 300)
+    b.put_u64_le(32, 250)
+    b.put_u64_le(40, 77)
+    let v = decode_statvfs("/data", "ext4", b.view_of())?
+    assert v == rv.core.Volume { mount: "/data", filesystem: "ext4", total: 4_096_000, available: 1_024_000 }
+    assert (try decode_statvfs("/data", "ext4", b.view_of()[0..39])) is .Err(.Malformed)
+    assert (try decode_statvfs("/data", "ext4", std.bytes.Bytes.zeroed(112).view_of())) is .Err(.Malformed)
+}
+
+priv fn win_perf(read_bytes: u64, write_bytes: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.zeroed(88)
+    b.put_u64_le(0, read_bytes)
+    b.put_u64_le(8, write_bytes)
+    b.put_u64_le(16, 3333)
+    b.put_u64_le(24, 4444)
+    b.put_u64_le(32, 5555)
+    b.put_u32_le(40, 66)
+    b.put_u32_le(44, 77)
+    b.put_u64_le(56, 8888)
+    b.put_u32_le(64, 3)
+    b
+}
+
+test "windows performance reply gives the byte counters and no busy time" {
+    let d = decode_disk_performance("PhysicalDrive3", win_perf(1111, 5_000_000_000).view_of())?
+    assert d == rv.core.DiskCounters { name: "PhysicalDrive3", read_bytes: 1111, write_bytes: 5_000_000_000, busy_ns: .None }
+}
+
+test "windows performance reply of another size or below zero is malformed" {
+    let b = win_perf(1, 2)
+    assert (try decode_disk_performance("d", b.view_of()[0..84])) is .Err(.Malformed)
+    assert (try decode_disk_performance("d", b.view_of()[0..0])) is .Err(.Malformed)
+    b.push_u64_le(0)
+    assert (try decode_disk_performance("d", b.view_of())) is .Err(.Malformed)
+    assert (try decode_disk_performance("d", win_perf(0x8000000000000000, 0).view_of())) is .Err(.Malformed)
+    assert (try decode_disk_performance("d", win_perf(0, 0x8000000000000000).view_of())) is .Err(.Malformed)
+}
+
+/// Names joined the way `QueryDosDeviceW` returns them, with `|` for each NUL.
+priv fn units(s: str) -> Vec<u16> {
+    let v = std.utf16.utf8_to_utf16(s)
+    for i in 0..v.len() { if v[i] == 124 { v[i] = 0 } }
+    v
+}
+
+test "windows drive numbers can have holes and come back sorted" {
+    let list = units("C:|PhysicalDrive10|PhysicalDrive0|NUL|PhysicalDrive2|PhysicalDrive|PhysicalDrive1x|XPhysicalDrive7|physical||")
+    assert decode_physical_drives(list.view_of())? == [0u32, 2, 10]
+    assert decode_physical_drives(units("NUL||").view_of())?.len() == 0
+}
+
+test "windows drive list that was cut short is malformed" {
+    assert (try decode_physical_drives(units("PhysicalDrive0|PhysicalDrive1|").view_of())) is .Err(.Malformed)
+    assert (try decode_physical_drives(units("PhysicalDrive0|PhysicalDri").view_of())) is .Err(.Malformed)
+    assert (try decode_physical_drives(units("").view_of())) is .Err(.Malformed)
+}
+
+test "windows substituted folders are told apart from volumes" {
+    assert is_substituted(decode_wide(units("\\??\\C:\\work||junk").view_of()))
+    assert !is_substituted(decode_wide(units("\\Device\\HarddiskVolume3||").view_of()))
+    assert decode_wide(units("NTFS|FAT32").view_of()) == "NTFS"
+}
+
+test "windows errors keep their class" {
+    assert win_error(2) is .Gone
+    assert win_error(21) is .Gone
+    assert win_error(1112) is .Gone
+    assert win_error(5) is .Denied
+    assert win_error(1) is .Unsupported
+    assert win_error(50) is .Unsupported
+    assert win_error(1005) == .Os { code: 1005 }
+}
+
+test "posix and file errors keep their class" {
+    assert errno_to_collect(2) is .Gone
+    assert errno_to_collect(1) is .Denied
+    assert errno_to_collect(13) is .Denied
+    assert errno_to_collect(5) == .Os { code: 5 }
+    assert io_to_collect(std.sys.io(.NotFound, "/proc/diskstats")) is .Unsupported
+    assert io_to_collect(std.sys.io(.Denied, "/proc/diskstats")) is .Denied
+    assert io_to_collect(std.sys.io(.Other { code: 5 }, "/proc/diskstats")) == .Os { code: 5 }
+}
+
+priv fn put_text(mut b: std.bytes.Bytes, at: u64, s: str) { b.copy_from_str(at, s, 0, s.len()) }
+
+priv fn statfs_record(mount: str, filesystem: str, source: str, flags: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.zeroed(2168)
+    b.put_u32_le(0, 4096)
+    b.put_u32_le(4, 1_048_576)
+    b.put_u64_le(8, 1000)
+    b.put_u64_le(16, 300)
+    b.put_u64_le(24, 250)
+    b.put_u64_le(32, 77)
+    b.put_u32_le(60, 0xFFFFFFFF)
+    b.put_u32_le(64, flags)
+    b.put_u32_le(68, 0xFFFFFFFF)
+    put_text(mut b, 72, filesystem)
+    put_text(mut b, 88, mount)
+    put_text(mut b, 1112, source)
+    b.put_u32_le(2136, 0xFFFFFFFF)
+    b
+}
+
+test "darwin statfs list keeps the volumes a user can browse" {
+    let b = statfs_record("/", "apfs", "/dev/disk3s1s1", 0x4909D001)
+    // The hidden data volume of the system, then a network share, devfs, a disc and a USB disk.
+    b.push_bytes(statfs_record("/System/Volumes/Data", "apfs", "/dev/disk3s5", 0x00101000).view_of())
+    b.push_bytes(statfs_record("/Volumes/Share", "smbfs", "//server.example/share", 0).view_of())
+    b.push_bytes(statfs_record("/dev", "devfs", "devfs", 0x00101000).view_of())
+    b.push_bytes(statfs_record("/Volumes/Disc", "cd9660", "/dev/disk5", 0x00001000).view_of())
+    b.push_bytes(statfs_record("/Volumes/USB", "exfat", "/dev/disk4s1", 0x00001000).view_of())
+    let list = decode_statfs_list(b.view_of())?
+    assert list.len() == 6
+    assert list[5].filesystem == "exfat"
+    assert list[5].source == "/dev/disk4s1"
+    assert list[5].flags == 0x1000
+    let kept = Vec.new<str>()
+    for m in list { if is_user_volume(m) { kept.push(std.text.from_utf8_lossy(m.mount.view_of())) } }
+    assert kept == ["/", "/Volumes/USB"]
+    // The system root counts even when it is marked as hidden.
+    assert is_user_volume(decode_statfs_list(statfs_record("/", "apfs", "/dev/disk3s1s1", 0x00101000).view_of())?[0])
+}
+
+test "darwin fresh statfs gives block sizes in bytes and must be the same mount" {
+    let b = statfs_record("/Volumes/USB", "exfat", "/dev/disk4s1", 0x1000)
+    let asked = decode_statfs_list(b.view_of())?
+    let v = decode_statfs(asked[0], b.view_of())?
+    assert v == rv.core.Volume { mount: "/Volumes/USB", filesystem: "exfat", total: 4_096_000, available: 1_024_000 }
+    // The disk was unplugged and the path now belongs to the root volume.
+    assert (try decode_statfs(asked[0], statfs_record("/", "apfs", "/dev/disk3s1s1", 0x1000).view_of())) is .Err(.Gone)
+}
+
+test "darwin cut-short and unterminated records are malformed" {
+    let b = statfs_record("/", "apfs", "/dev/disk3s1s1", 0x1000)
+    assert (try decode_statfs_list(b.view_of()[0..0])) is .Err(.Malformed)
+    assert (try decode_statfs_list(b.view_of()[0..2167])) is .Err(.Malformed)
+    for i in 0..1024 { b.set(88 + i, 65) }
+    assert (try decode_statfs_list(b.view_of())) is .Err(.Malformed)
+}
+
+test "darwin whole disk names" {
+    assert is_whole_bsd_name("disk0")
+    assert is_whole_bsd_name("disk12")
+    assert !is_whole_bsd_name("disk0s1")
+    assert !is_whole_bsd_name("disk")
+    assert !is_whole_bsd_name("en0")
+}
+
+@target(os: "windows")
+test "windows live disk counters never go backwards" {
+    provide { std.sys.Fs.Empty, rv.disk.Live } {
+        let first = rv.core.Disk.read()?
+        let second = rv.core.Disk.read()?
+        assert first.devices.len() >= 1
+        assert first.taken_ns > 0
+        assert second.taken_ns > first.taken_ns
+        for d in second.devices {
+            assert d.name.starts_with("PhysicalDrive")
+            for e in first.devices {
+                if e.name == d.name {
+                    assert d.read_bytes >= e.read_bytes
+                    assert d.write_bytes >= e.write_bytes
+                }
+            }
+        }
+        // The disk Windows runs from has been read since boot.
+        let total: u64 = 0
+        for d in second.devices { total += d.read_bytes }
+        assert total > 0
+    }
+}
+
+@target(os: "windows")
+test "windows opens a missing drive as gone" {
+    provide { WinOs } { assert (try win_disk(999_999)) is .Err(.Gone) }
+}
+
+@target(os: "windows")
+test "windows live volumes restore the thread error mode" {
+    provide { std.sys.Fs.Empty, WinOs, LinuxOs, DarwinOs, rv.disk.volumes.Live } {
+        let before = WinOs.get_thread_error_mode()
+        let r = rv.core.Volumes.read()?
+        assert WinOs.get_thread_error_mode() == before
+        assert r.volumes.len() >= 1
+        for v in r.volumes {
+            assert v.total > 0
+            assert v.available <= v.total
+            assert !v.filesystem.is_empty()
+            assert v.mount.len() == 3
+        }
     }
 }

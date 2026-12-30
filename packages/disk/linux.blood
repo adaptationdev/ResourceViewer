@@ -1,0 +1,286 @@
+/// Linux disk counters from `/proc/diskstats`, and volumes from `/proc/self/mountinfo` plus
+/// `statvfs`.
+///
+/// `/proc/diskstats` (`diskstats_show` in `block/genhd.c`, `Documentation/admin-guide/iostats.rst`):
+/// `major minor name`, then reads completed, reads merged, sectors read, ms reading, writes
+/// completed, writes merged, sectors written, ms writing, I/Os in progress, ms doing I/O, and
+/// newer fields that are not used. A sector here is always 512 bytes.
+///
+/// Only physical whole devices are kept. Partitions, `loop`, `ram` and `zram` are skipped, and
+/// so are stacked devices (`dm-*`, `md*`, `bcache*`, `drbd*`, an NVMe multipath head): their
+/// traffic is counted again on the disks below them.
+///
+/// `/proc/self/mountinfo` (`show_mountinfo` in `fs/proc_namespace.c`):
+/// `id parent major:minor root mountpoint options [tag...] - type source super-options`, with
+/// space, tab, newline and backslash in paths written as three octal digits.
+///
+/// `struct statvfs` is read as glibc `bits/statvfs.h` and musl `sys/statvfs.h` lay it out on
+/// 64-bit CPUs: `f_bsize`, `f_frsize`, `f_blocks`, `f_bfree`, `f_bavail`, eight bytes each.
+namespace rv.disk
+
+priv const LINUX_TEXT_CAP: u64 = 16_777_216
+priv const LINUX_SECTOR: u64 = 512
+/// Blank-separated columns of one `/proc/diskstats` line.
+priv const STAT_NAME: u64 = 2
+priv const STAT_SECTORS_READ: u64 = 5
+priv const STAT_SECTORS_WRITTEN: u64 = 9
+priv const STAT_BUSY_MS: u64 = 12
+/// Columns every kernel since 2.6.25 prints.
+priv const STAT_MIN_FIELDS: u64 = 14
+
+priv const VFS_OFF_FRSIZE: u64 = 8
+priv const VFS_OFF_BLOCKS: u64 = 16
+priv const VFS_OFF_BAVAIL: u64 = 32
+/// Larger than the 112 bytes of `struct statvfs`.
+priv const VFS_BUF: u64 = 256
+
+/// Local disk file systems. Anything else is skipped without being touched: asking a network
+/// mount whose server is gone can block, and asking an automount point can mount it. An
+/// unknown local file system is therefore missing from the list instead of risking a hang.
+priv const LINUX_LOCAL_FS: [str; 22] = [
+    "ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "f2fs", "bcachefs", "jfs", "reiserfs", "nilfs2",
+    "vfat", "msdos", "exfat", "ntfs", "ntfs3", "fuseblk", "hfs", "hfsplus", "apfs", "ubifs", "udf",
+]
+
+pub shareable extern service LinuxOs {
+    @target(os: "linux")
+    priv fn statvfs(@ptr path: [u8], @ptr mut out: [u8]) -> i32 fails { std.os.Errno } = "statvfs";
+}
+
+/// One mounted local file system. `path` is the exact bytes the kernel knows it by.
+@derive(Eq, Show)
+pub struct LinuxMount { pub path: Vec<u8>, pub filesystem: str }
+
+/// One mountinfo line, before the visibility rules.
+priv struct MountLine { id: u64, parent: u64, device: str, path: Vec<u8>, filesystem: str }
+
+/// The physical disks of `/proc/diskstats`, in file order. An empty or cut-short file is
+/// `.Malformed`. A file with only skipped devices gives an empty list.
+pub fn decode_diskstats(b: [u8]) -> Vec<rv.core.DiskCounters> fails { rv.core.CollectError } {
+    if b.len() == 0 || b.len() > LINUX_TEXT_CAP || b[b.len() - 1] != '\n' { fail .Malformed }
+    let all = Vec.new<rv.core.DiskCounters>()
+    let names = Set.new<str>()
+    // Multipath heads whose paths are listed as devices of their own.
+    let heads = Set.new<str>()
+    let at: u64 = 0
+    while at < b.len() {
+        let start = at
+        let end = std.bytes.next_line(b, mut at)
+        let f = blank_fields(b[start..end])
+        if f.len() < STAT_MIN_FIELDS { fail .Malformed }
+        let name = std.text.from_utf8_lossy(f[STAT_NAME])
+        let .Some(read_bytes) = checked_mul(decimal(f[STAT_SECTORS_READ])?, LINUX_SECTOR) else { fail .Malformed }
+        let .Some(write_bytes) = checked_mul(decimal(f[STAT_SECTORS_WRITTEN])?, LINUX_SECTOR) else { fail .Malformed }
+        let .Some(busy) = checked_mul(decimal(f[STAT_BUSY_MS])?, 1_000_000) else { fail .Malformed }
+        if nvme_head(name) is .Some(head) { let _ = heads.insert(move head) }
+        if !names.insert(name.clone()) { fail .Malformed }
+        all.push(rv.core.DiskCounters { name, read_bytes, write_bytes, busy_ns: .Some(busy) })
+    }
+    let out = Vec.new<rv.core.DiskCounters>()
+    for d in move all {
+        if is_virtual_name(d.name) || heads.contains(d.name) || is_partition(d.name, names) { continue }
+        out.push(move d)
+    }
+    out
+}
+
+/// Devices in memory, and devices stacked on other listed devices.
+priv fn is_virtual_name(name: str) -> bool {
+    for p in ["loop", "ram", "zram", "dm-", "md", "bcache", "drbd"] {
+        if name.starts_with(p) { return true }
+    }
+    false
+}
+
+/// The kernel names a partition after its disk plus a number, with a `p` between them when the
+/// disk name ends in a digit (`bdev_add_partition` in `block/partitions/core.c`). Whole devices
+/// are always listed, so a name is a partition exactly when that disk is listed too.
+priv fn is_partition(name: str, names: Set<str>) -> bool {
+    let n = name.len()
+    while n > 0 && is_digit(name.byte(n - 1)) { n -= 1 }
+    if n == 0 || n == name.len() { return false }
+    if names.contains_str(name[0..n]) { return true }
+    n >= 2 && name.byte(n - 1) == 'p' && is_digit(name.byte(n - 2)) && names.contains_str(name[0..n - 1])
+}
+
+/// `nvme0n1` for the multipath path `nvme0c1n1` (`nvme_alloc_ns` in `drivers/nvme/host/core.c`).
+/// The paths carry the physical traffic, so the head is dropped the way `dm-*` is.
+priv fn nvme_head(name: str) -> Option<str> {
+    if !name.starts_with("nvme") { return .None }
+    let c: u64 = 4
+    while c < name.len() && is_digit(name.byte(c)) { c += 1 }
+    if c == 4 || c >= name.len() || name.byte(c) != 'c' { return .None }
+    let n = c + 1
+    while n < name.len() && is_digit(name.byte(n)) { n += 1 }
+    if n == c + 1 || n >= name.len() || name.byte(n) != 'n' { return .None }
+    .Some("${name[0..c]}${name[n..name.len()]}")
+}
+
+/// The local file systems of `/proc/self/mountinfo` that can be reached by their path, one per
+/// device. Bind mounts and btrfs subvolumes repeat a device: the shortest path is kept, and the
+/// first one on a tie. An empty or cut-short file is `.Malformed`.
+pub fn decode_mountinfo(b: [u8]) -> Vec<LinuxMount> fails { rv.core.CollectError } {
+    if b.len() == 0 || b.len() > LINUX_TEXT_CAP || b[b.len() - 1] != '\n' { fail .Malformed }
+    let lines = Vec.new<MountLine>()
+    let at: u64 = 0
+    while at < b.len() {
+        let start = at
+        let end = std.bytes.next_line(b, mut at)
+        lines.push(mount_line(b[start..end])?)
+    }
+    let keep = Vec.new<u64>()
+    for i in 0..lines.len() {
+        if !is_local_fs(lines[i].filesystem) || is_hidden(lines.view_of(), i) { continue }
+        let slot: Option<u64> = .None
+        for k in 0..keep.len() {
+            if lines[keep[k]].device == lines[i].device { slot = .Some(k) }
+        }
+        match slot {
+            .None => keep.push(i),
+            .Some(k) => if lines[i].path.len() < lines[keep[k]].path.len() { keep[k] = i },
+        }
+    }
+    let out = Vec.new<LinuxMount>()
+    for i in keep {
+        out.push(LinuxMount { path: lines[i].path.clone(), filesystem: lines[i].filesystem.clone() })
+    }
+    out
+}
+
+priv fn mount_line(line: [u8]) -> MountLine fails { rv.core.CollectError } {
+    let f = blank_fields(line)
+    if f.len() < 9 { fail .Malformed }
+    // Zero or more tags come before the lone "-".
+    let dash: u64 = 6
+    while dash < f.len() && !f[dash].eq("-") { dash += 1 }
+    // The source can be an empty string, which leaves only the type and the options.
+    if dash + 2 >= f.len() { fail .Malformed }
+    let path = unescape_octal(f[4])
+    if path.len() == 0 || path[0] != '/' { fail .Malformed }
+    MountLine {
+        id: decimal(f[0])?
+        parent: decimal(f[1])?
+        device: std.text.from_utf8_lossy(f[2])
+        path
+        filesystem: std.text.from_utf8_lossy(f[dash + 1])
+    }
+}
+
+priv fn is_local_fs(filesystem: str) -> bool {
+    for fs in LINUX_LOCAL_FS {
+        if filesystem == fs { return true }
+    }
+    // `fuseblk` can carry a subtype.
+    filesystem.starts_with("fuseblk.")
+}
+
+/// Whether another mount covers mount `at`, so that its path leads somewhere else. `statvfs`
+/// would then describe, or wait for, the covering mount. File order proves nothing here: a
+/// root mounted by an initramfs comes after the mounts inside it, so the parent ids decide.
+priv fn is_hidden(all: [MountLine], at: u64) -> bool {
+    // Mounted exactly on top of this one.
+    for m in all {
+        if m.parent == all[at].id && m.id != all[at].id && m.path == all[at].path { return true }
+    }
+    // Mounted over a folder on the way to this one, or to one of the mounts it sits in.
+    let cur = at
+    for _step in 0..all.len() {
+        // The first mount of all is its own parent: there is nothing above it.
+        if all[cur].parent == all[cur].id { return false }
+        let up: Option<u64> = .None
+        for j in 0..all.len() {
+            if j == cur { continue }
+            // The parent is no neighbour, even when it is its own parent.
+            if all[j].id == all[cur].parent { up = .Some(j); continue }
+            if all[j].parent == all[cur].parent && is_inside(all[cur].path.view_of(), all[j].path.view_of()) { return true }
+        }
+        let .Some(next) = up else { return false }
+        cur = next
+    }
+    false
+}
+
+/// Whether `path` is `dir` or lies below it.
+priv fn is_inside(path: [u8], dir: [u8]) -> bool {
+    if dir.eq("/") { return true }
+    if path.len() < dir.len() || !path[0..dir.len()].eq(dir) { return false }
+    path.len() == dir.len() || path[dir.len()] == '/'
+}
+
+/// `\040` style escapes back to bytes. A backslash without three octal digits stays as it is.
+priv fn unescape_octal(s: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] == '\\' && i + 3 < s.len() && s[i + 1] >= '0' && s[i + 1] <= '3' && is_octal(s[i + 2]) && is_octal(s[i + 3]) {
+            out.push(((s[i + 1] - '0') << 6) | ((s[i + 2] - '0') << 3) | (s[i + 3] - '0'))
+            i += 4
+        } else {
+            out.push(s[i])
+            i += 1
+        }
+    }
+    out
+}
+
+/// Total and available bytes from `struct statvfs`, the same two numbers `df -B1` prints.
+pub fn decode_statvfs(mount: str, filesystem: str, b: [u8]) -> rv.core.Volume fails { rv.core.CollectError } {
+    volume_of(mount, filesystem, must_u64(b, VFS_OFF_BLOCKS)?, must_u64(b, VFS_OFF_BAVAIL)?, must_u64(b, VFS_OFF_FRSIZE)?)?
+}
+
+fn read_linux_disks() -> rv.core.DiskReading needs { std.sys.Fs } fails { rv.core.CollectError } {
+    if !(std.os.target() is .Linux) { fail .Unsupported }
+    let text = try { std.sys.Fs.read("/proc/diskstats")? } catch { e => fail io_to_collect(e) }
+    let taken = std.perf.now_ns()
+    let devices = decode_diskstats(text.view_of())?
+    if devices.len() == 0 { fail .Unsupported }
+    rv.core.DiskReading { taken_ns: taken, devices }
+}
+
+fn read_linux_volumes() -> rv.core.VolumeReading needs { std.sys.Fs, LinuxOs } fails { rv.core.CollectError } {
+    if !(std.os.target() is .Linux) { fail .Unsupported }
+    let text = try { std.sys.Fs.read("/proc/self/mountinfo")? } catch { e => fail io_to_collect(e) }
+    let results = Vec.new<Result<rv.core.Volume, rv.core.CollectError>>()
+    for m in decode_mountinfo(text.view_of())? {
+        results.push(try linux_volume(m))
+    }
+    rv.core.VolumeReading { volumes: keep_readable(move results)? }
+}
+
+priv fn linux_volume(m: LinuxMount) -> rv.core.Volume needs { LinuxOs } fails { rv.core.CollectError } {
+    if !(std.os.target() is .Linux) { fail .Unsupported }
+    let path = c_path(m.path.view_of())
+    let buf = std.bytes.Bytes.zeroed(VFS_BUF)
+    let view = buf.slice_mut(0, VFS_BUF)
+    try { let _ = LinuxOs.statvfs(path.view_of(), mut view)? } catch { std.os.Errno { code } => fail errno_to_collect(code) }
+    decode_statvfs(std.text.from_utf8_lossy(m.path.view_of()), m.filesystem, buf.view_of())?
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn is_octal(c: u8) -> bool { c >= '0' && c <= '7' }
+
+/// The columns of a line. Paths and names never hold a raw blank: the kernel escapes it.
+priv fn blank_fields(line: [u8]) -> Vec<[u8]> {
+    let out = Vec.new<[u8]>()
+    let i: u64 = 0
+    while i < line.len() {
+        while i < line.len() && line[i] == ' ' { i += 1 }
+        let start = i
+        while i < line.len() && line[i] != ' ' { i += 1 }
+        if i > start { out.push(line[start..i]) }
+    }
+    out
+}
+
+/// A whole field of decimal digits that fits in 64 bits.
+priv fn decimal(s: [u8]) -> u64 fails { rv.core.CollectError } {
+    if s.len() == 0 { fail .Malformed }
+    let v: u64 = 0
+    for c in s {
+        if !is_digit(c) { fail .Malformed }
+        let d = (c - '0').to_u64()
+        if v > (std.u64.MAX - d) / 10 { fail .Malformed }
+        v = v * 10 + d
+    }
+    v
+}

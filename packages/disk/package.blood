@@ -1,11 +1,46 @@
 /// `rv.disk`: bytes read and written per physical disk, and used space per volume.
-/// Two services because they run in different sampler lanes: `rv.disk.Disk` is fast,
-/// `rv.disk.Volumes` is slow. F00 ships the stubs; F03
-/// (docs/plan/features/F03-disk.md) fills in the readers.
+/// Two services because they run in different sampler lanes: `rv.disk.Live` is fast,
+/// `rv.disk.volumes.Live` is slow. Readers: Linux `/proc/diskstats`, `/proc/self/mountinfo`
+/// and `statvfs`; Windows `IOCTL_DISK_PERFORMANCE` and the volume calls; macOS IOKit block
+/// storage statistics, `getfsstat` and `statfs`. Decoders are pure functions over bytes.
 Package {
     name: "rv.disk"
     version: "0.1.0"
     caps: [.Fs]
     deps: [Dep { name: "rv.core" }]
-    ffi: Ffi { symbols: [] }
+    ffi: Ffi {
+        symbols: [
+            "CFDictionaryGetTypeID",
+            "CFDictionaryGetValue",
+            "CFGetTypeID",
+            "CFNumberGetTypeID",
+            "CFNumberGetValue",
+            "CFRelease",
+            "CFStringCreateWithCString",
+            "CFStringGetCString",
+            "CFStringGetTypeID",
+            "CloseHandle",
+            "CreateFileW",
+            "DeviceIoControl",
+            "GetDiskFreeSpaceExW",
+            "GetDriveTypeW",
+            "GetLastError",
+            "GetLogicalDrives",
+            "GetThreadErrorMode",
+            "GetVolumeInformationW",
+            "IOIteratorIsValid",
+            "IOIteratorNext",
+            "IOObjectRelease",
+            "IORegistryEntryCreateCFProperty",
+            "IORegistryEntrySearchCFProperty",
+            "IOServiceGetMatchingServices",
+            "IOServiceMatching",
+            "QueryDosDeviceW",
+            "SetThreadErrorMode",
+            "getfsstat",
+            "statfs",
+            "statvfs",
+        ]
+        macos: Link { frameworks: ["IOKit", "CoreFoundation"] }
+    }
 }

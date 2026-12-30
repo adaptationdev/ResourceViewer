@@ -1,19 +1,103 @@
 namespace rv.disk
 
-// F03 declares the foreign OS calls here as a `shareable extern service Os { ... }`
-// (one op per symbol, each tagged `@target(os: "...")`, mirrored in `ffi.symbols`
-// in package.blood). Blood 0.0.28 rejects an extern service with no functions, so
-// the F00 stub carries the wiring only: `ffi: Ffi { symbols: [] }` in the manifest.
-
-/// Live disk-activity collector (fast lane). F00 ships a stub that is unsupported
-/// on every OS; F03 adds the readers behind `read_windows`, `read_linux` and `read_darwin`.
-pub layer Live: rv.core.Disk needs { std.sys.Fs } {
+/// Live disk-activity collector (fast lane): cumulative bytes per physical disk. `rv.core`
+/// turns two readings into a rate. A disk that cannot be read is left out, never a zero.
+pub layer Live: rv.core.Disk needs { std.sys.Fs, WinOs, DarwinOs } {
     fn read() -> rv.core.DiskReading fails { rv.core.CollectError } {
         match std.os.target() {
-            .Windows => fail .Unsupported,
-            .Linux => fail .Unsupported,
-            .MacOs => fail .Unsupported,
+            .Windows => read_windows_disks()?,
+            .Linux => read_linux_disks()?,
+            .MacOs => read_darwin_disks()?,
             .Wasm => fail .Unsupported,
         }
     }
+}
+
+/// The entries that were read. One failed disk or volume drops only itself. When nothing was
+/// read the first failure is reported, and `.Unsupported` when there was nothing to read, so
+/// an empty list never leaves this package.
+fn keep_readable<T>(move results: Vec<Result<T, rv.core.CollectError>>) -> Vec<T> fails { rv.core.CollectError } {
+    let out = Vec.new<T>()
+    let first: Option<rv.core.CollectError> = .None
+    for r in move results {
+        match move r {
+            .Ok(v) => out.push(move v),
+            .Err(e) => if first is .None { first = .Some(e) },
+        }
+    }
+    if out.len() > 0 { return out }
+    if first is .Some(e) { fail e }
+    fail .Unsupported
+}
+
+/// A volume with a real size. A zero size, a wrapped size or more free space than the volume
+/// holds is `.Malformed`. `unit` is the byte size of one block.
+fn volume_of(mount: str, filesystem: str, blocks: u64, available: u64, unit: u64) -> rv.core.Volume fails { rv.core.CollectError } {
+    if filesystem.is_empty() || blocks == 0 || available > blocks { fail .Malformed }
+    let .Some(total) = checked_mul(blocks, unit) else { fail .Malformed }
+    if total == 0 { fail .Malformed }
+    rv.core.Volume { mount: mount.clone(), filesystem: filesystem.clone(), total, available: available * unit }
+}
+
+/// `a * b`, or `None` when the product would wrap.
+fn checked_mul(a: u64, b: u64) -> Option<u64> {
+    if b != 0 && a > std.u64.MAX / b { .None } else { .Some(a * b) }
+}
+
+/// Little-endian `u32` at `b[at..at + 4]`, or `None` when the span is short.
+fn le_u32(b: [u8], at: u64) -> Option<u32> {
+    if at + 4 > b.len() { return .None }
+    let v = b[at].to_u32()
+        | (b[at + 1].to_u32() << 8)
+        | (b[at + 2].to_u32() << 16)
+        | (b[at + 3].to_u32() << 24)
+    .Some(v)
+}
+
+/// Little-endian `u64` at `b[at..at + 8]`, or `None` when the span is short.
+fn le_u64(b: [u8], at: u64) -> Option<u64> {
+    let lo = le_u32(b, at)?
+    let hi = le_u32(b, at + 4)?
+    .Some(lo.to_u64() | (hi.to_u64() << 32))
+}
+
+fn must_u64(b: [u8], at: u64) -> u64 fails { rv.core.CollectError } {
+    let .Some(v) = le_u64(b, at) else { fail .Malformed }
+    v
+}
+
+/// A signed 64-bit counter. A negative one is `.Malformed`, not a huge positive number.
+fn must_counter(b: [u8], at: u64) -> u64 fails { rv.core.CollectError } {
+    let v = must_u64(b, at)?
+    if v > std.i64.MAX.to_u64() { fail .Malformed }
+    v
+}
+
+/// A failed read of one of the `/proc` files. Kinds without an errno use `.Os { code: -1 }`.
+fn io_to_collect(e: std.sys.IoError) -> rv.core.CollectError {
+    match e.kind {
+        .NotFound => .Unsupported,
+        .Denied | .NotPermitted => .Denied,
+        .Invalid | .UnexpectedEof => .Malformed,
+        .Other { code } => .Os { code: code.to_i64() },
+        _ => .Os { code: -1 },
+    }
+}
+
+/// `statvfs`, `statfs` and `getfsstat` failures. `ENOENT` 2, `EPERM` 1 and `EACCES` 13 have
+/// the same numbers on Linux and macOS.
+fn errno_to_collect(code: i32) -> rv.core.CollectError {
+    match code {
+        2 => .Gone,
+        1 | 13 => .Denied,
+        _ => .Os { code: code.to_i64() },
+    }
+}
+
+/// `path` with a terminating NUL, for a C call.
+fn c_path(path: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(path.len() + 1)
+    b.push_bytes(path)
+    b.push_byte(0)
+    b
 }
