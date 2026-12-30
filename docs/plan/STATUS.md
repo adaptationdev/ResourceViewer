@@ -4,7 +4,7 @@ Integrator only. Values: `todo`, `active`, `review`, `merged`, `blocked`.
 
 | ID | Status | Branch | PR | Notes |
 |---|---|---|---|---|
-| F00 | review | `feat/F00-foundation` | | Done on main 2026-12-30 (session A, main checkout): workspace, core (+Json, +Option fields after review), 7 collectors, sampler/widgets/settings stubs, probe, desktop shell+9 views, tools/verify, worktree trial OK. CI removed by the owner before it ran (no GitHub Actions). Pending: reviewer delta check on the contract amendments. F01+ may start from worktrees once F00 is marked merged. |
+| F00 | merged | | | Merged to main 2026-12-30 (session A, main checkout, through 25f98d5). Contract frozen after a fresh-session adversarial review and a delta re-check: "CONTRACT: approved", all 11 findings fixed. CI removed by the owner before it ever ran; verification is `tools/verify` per OS. Acceptance met except the owner-waived CI item. Wave 1 (F06, F07, F01, F05 first, then F02, F03, F04) is ready to start on the owner's word; do not start it before then. |
 | F01 | todo | `feat/F01-cpu` | | |
 | F02 | todo | `feat/F02-memory` | | |
 | F03 | todo | `feat/F03-disk` | | |
