@@ -1,15 +1,19 @@
+/// Live process control. `terminate` re-checks the start time and refuses
+/// pid 0, 1, 4 and this process before any OS call.
 namespace rv.processes.control
 
-/// Live process-control service. F00 ships a stub that refuses every OS;
-/// F05 implements SIGTERM on Unix and `TerminateProcess` on Windows, re-checking
-/// the start time first. Control lives in its own namespace so both services can
-/// name their production layer `Live`, per the naming guide.
-pub layer Live: rv.core.ProcessControl needs { std.sys.Fs } {
+pub layer Live: rv.core.ProcessControl needs {
+    std.sys.Fs,
+    rv.processes.WindowsOs,
+    rv.processes.DarwinOs,
+    rv.processes.UnixOs,
+} {
     fn terminate(id: rv.core.ProcessId) fails { rv.core.CollectError } {
+        if rv.processes.termination_refusal(id.pid, std.os.current_pid()) is .Some(e) { fail e }
         match std.os.target() {
-            .Windows => fail .Unsupported,
-            .Linux => fail .Unsupported,
-            .MacOs => fail .Unsupported,
+            .Windows => rv.processes.terminate_windows(id)?,
+            .Linux => rv.processes.terminate_linux(id)?,
+            .MacOs => rv.processes.terminate_darwin(id)?,
             .Wasm => fail .Unsupported,
         }
     }

@@ -1,10 +1,39 @@
-/// `rv.processes`: the process list and safe termination. Two services:
+/// `rv.processes`: the process list and safe termination.
 /// `rv.processes.Processes` (medium lane) and `rv.processes.ProcessControl`.
-/// F00 ships the stubs; F05 (docs/plan/features/F05-processes.md) fills them in.
+///
+/// The library asks only for `.Fs` (`/proc` and `/etc/passwd`). Monotonic time is
+/// `std.perf.now_ns`, which needs no `.Clock` grant. Termination and the
+/// Windows process table are direct FFI, so apps do not grant `.Process`.
+/// Tests that spawn a child opt into `.Process` through `test_caps`.
 Package {
     name: "rv.processes"
     version: "0.1.0"
     caps: [.Fs]
+    test_caps: [.Process]
     deps: [Dep { name: "rv.core" }]
-    ffi: Ffi { symbols: [] }
+    ffi: Ffi {
+        symbols: [
+            "CloseHandle",
+            "GetExitCodeProcess",
+            "GetLastError",
+            "GetProcessHeap",
+            "GetProcessTimes",
+            "GetTokenInformation",
+            "HeapAlloc",
+            "HeapFree",
+            "LookupAccountSidW",
+            "NtQueryInformationProcess",
+            "NtQuerySystemInformation",
+            "OpenProcess",
+            "OpenProcessToken",
+            "TerminateProcess",
+            "kill",
+            "mach_timebase_info",
+            "memcpy",
+            "proc_listallpids",
+            "proc_pidinfo",
+            "sysctl",
+        ]
+        windows: Link { libs: ["ntdll", "advapi32"] }
+    }
 }

@@ -1,0 +1,159 @@
+// The little-endian readers are adapted from Anomaly's `apps/bpm` at tag v0.0.28.
+// Copyright (c) 2026 Anomaly, MIT License. See THIRD_PARTY.md.
+///
+/// Shared pure helpers: start-time identity, untrusted-text cleanup, little-endian
+/// reads, and the terminate refusal that runs before any OS call.
+namespace rv.processes
+
+/// Little-endian integer at `at`, or 0 when the slice is short.
+pub fn le_u16(b: [u8], at: u64) -> u16 {
+    if at + 2 > b.len() { return 0 }
+    b[at].to_u16() | (b[at + 1].to_u16() << 8)
+}
+
+pub fn le_u32(b: [u8], at: u64) -> u32 {
+    if at + 4 > b.len() { return 0 }
+    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
+}
+
+pub fn le_u64(b: [u8], at: u64) -> u64 {
+    le_u32(b, at).to_u64() | (le_u32(b, at + 4).to_u64() << 32)
+}
+
+/// Microseconds since the Unix epoch, truncated the same way by every reader
+/// and by the re-check inside `terminate`. Equality is exact only when both
+/// sides call this function.
+pub fn start_us_of(secs: i64, usec: u32) -> i64 {
+    let u: i64 = if usec < 1_000_000 { usec.to_i64() } else { 0 }
+    std.i64.saturating_add(std.i64.saturating_mul(secs, 1_000_000), u)
+}
+
+/// Win32 `FILETIME` (100 ns ticks since 1601-01-01 UTC) as `start_us`.
+/// `ticks == 0` is not a time; callers pass the boot instant they use everywhere.
+pub fn start_us_from_filetime(ticks: u64, boot_us: i64) -> i64 {
+    if ticks == 0 || ticks > std.i64.MAX.to_u64() { return boot_us }
+    let lo: u32 = (ticks & 0xFFFF_FFFF).to_u32()
+    let hi: u32 = (ticks >> 32).to_u32()
+    let (secs, nsec) = std.sys.win_filetime_to_timespec(lo, hi)
+    let usec: u32 = if nsec <= 0 { 0 } else { (nsec / 1000).to_u32() }
+    start_us_of(secs, if usec < 1_000_000 { usec } else { 0 })
+}
+
+/// `/proc` start ticks (`USER_HZ` = 100) counted from `boot_unix`.
+///
+/// `boot_unix` is `btime`, which Linux derives from the wall clock. When the clock is
+/// stepped (by hand, or by a time service after resume) `btime` moves, and so does the
+/// `start_us` of every running process at once. `terminate` then answers `.Gone` for
+/// ids read before the step, which is safe, but history or a selection keyed by
+/// `ProcessId` sees every process end and a new one start.
+pub fn linux_start_us(boot_unix: i64, start_ticks: u64) -> i64 {
+    let whole: u64 = start_ticks / 100
+    let add: i64 = if whole > std.i64.MAX.to_u64() { std.i64.MAX } else { whole.to_i64() }
+    let usec: u32 = ((start_ticks % 100) * 10_000).to_u32()
+    start_us_of(std.i64.saturating_add(boot_unix, add), usec)
+}
+
+/// Cleans attacker-controlled process text. Line breaks and tabs become a space, so the
+/// words around them stay apart; other terminal controls and bidirectional marks are
+/// dropped. Invalid UTF-8 is already replaced before this runs. Nothing here is logged.
+pub fn sanitize_text(s: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < s.len() {
+        let dec = std.text.decode_char(s, at)
+        if (dec.c >= 0x09 && dec.c <= 0x0D) || dec.c == 0x85 || dec.c == 0x2028 || dec.c == 0x2029 {
+            std.text.push(mut out, " ")
+        } else if !std.text.is_term_hazard(dec.c) {
+            std.text.push_scalar(mut out, dec.c)
+        }
+        at += dec.len
+    }
+    out
+}
+
+/// `None` when `s` is empty or blank after cleanup, so a missing command stays missing.
+pub fn clean_optional(s: str) -> Option<str> {
+    let cleaned = sanitize_text(s)
+    if std.text.is_empty(std.text.trim(cleaned)) { .None } else { .Some(cleaned) }
+}
+
+/// Joins argument words with a single space, then drops control characters.
+pub fn command_from_args(args: Vec<str>) -> Option<str> {
+    if args.len() == 0 { return .None }
+    let out = ""
+    let i: u64 = 0
+    for a in args {
+        if i > 0 { std.text.push(mut out, " ") }
+        std.text.push(mut out, a)
+        i += 1
+    }
+    clean_optional(out)
+}
+
+/// One row of the contract. Names, commands and users are cleaned here so a
+/// caller cannot forget. Counters stay as the OS reported them, including a
+/// real zero; `None` means the field was not readable.
+pub fn process_row(
+    pid: u32,
+    start_us: i64,
+    parent: u32,
+    name: str,
+    command: Option<str>,
+    user: Option<str>,
+    state: rv.core.ProcessState,
+    threads: Option<u32>,
+    cpu_ns: Option<u64>,
+    memory: Option<u64>,
+) -> rv.core.Process {
+    let command_clean: Option<str> = match command {
+        .Some(c) => clean_optional(c),
+        .None => .None,
+    }
+    let user_clean: Option<str> = match user {
+        .Some(u) => clean_optional(u),
+        .None => .None,
+    }
+    rv.core.Process {
+        id: rv.core.ProcessId { pid, start_us },
+        parent,
+        name: sanitize_text(name),
+        command: command_clean,
+        user: user_clean,
+        state,
+        threads,
+        cpu_ns,
+        memory,
+    }
+}
+
+/// Refuses pid 0 (idle), pid 1 (init), pid 4 (Windows System) and this process.
+/// Pure: callers run it before `OpenProcess`, `kill` or `TerminateProcess`.
+pub fn termination_refusal(pid: u32, self_pid: u32) -> Option<rv.core.CollectError> {
+    if pid == 0 || pid == 1 || pid == 4 || pid == self_pid { .Some(.Denied) } else { .None }
+}
+
+/// The errno `kill` failed with, as a contract error.
+pub fn from_errno(code: i32) -> rv.core.CollectError {
+    if code == std.os.ESRCH { .Gone }
+    else if code == std.os.EPERM || code == std.os.EACCES { .Denied }
+    else { .Os { code: code.to_i64() } }
+}
+
+/// A failed file read as a contract error. Only "not found" means the process is gone.
+pub fn from_io(kind: std.sys.IoKind) -> rv.core.CollectError {
+    match kind {
+        .NotFound => .Gone,
+        .Denied | .NotPermitted => .Denied,
+        // `/proc` answers `ESRCH` when the process ends while its file is open.
+        .Other { code } => from_errno(code),
+        .Exists => .Os { code: std.os.EEXIST.to_i64() },
+        .NotDir => .Os { code: std.os.ENOTDIR.to_i64() },
+        .IsDir => .Os { code: std.os.EISDIR.to_i64() },
+        .Invalid => .Os { code: std.os.EINVAL.to_i64() },
+        .NotEmpty => .Os { code: std.os.ENOTEMPTY.to_i64() },
+        .TimedOut => .Os { code: std.os.ETIMEDOUT.to_i64() },
+        .BrokenPipe => .Os { code: std.os.EPIPE.to_i64() },
+        .WouldBlock => .Os { code: std.os.EAGAIN.to_i64() },
+        .UnexpectedEof => .Malformed,
+    }
+}

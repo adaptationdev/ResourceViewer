@@ -1,0 +1,378 @@
+// Process-table decoders adapted from Anomaly's `apps/bpm` at tag v0.0.28.
+// Copyright (c) 2026 Anomaly, MIT License. See THIRD_PARTY.md.
+///
+/// Linux `/proc` text, parsed as pure functions over bytes. The live reader is
+/// the only code that touches the filesystem.
+namespace rv.processes
+
+/// `kill` for Linux. macOS has its own copy in `DarwinOs` so each function is
+/// guarded by the OS it is lowered for.
+pub shareable extern service UnixOs {
+    @target(os: "linux")
+    priv fn kill(pid: i32, sig: i32) -> i32 fails { std.os.Errno } = "kill";
+}
+
+/// `SIGTERM`.
+priv const LINUX_SIGTERM: i32 = 15
+
+/// Fields from `/proc/<pid>/stat` that a row uses. Ticks are 100 Hz.
+/// Kernel threads stay in the list; `PF_KTHREAD` is not stored.
+pub struct LinuxStat {
+    pub pid: u32
+    pub comm: str
+    pub state: rv.core.ProcessState
+    pub ppid: u32
+    pub utime: u64
+    pub stime: u64
+    pub threads: u32
+    pub start_ticks: u64
+}
+
+/// What `/proc/<pid>/status` adds. A missing line stays `None` (a kernel thread
+/// has no `VmRSS`; that is not a zero resident set).
+@derive(Copy)
+pub struct LinuxStatus {
+    pub uid: Option<u32>
+    pub rss_bytes: Option<u64>
+}
+
+/// A decimal number spelled by all of `b[from..to]`, else `None`.
+pub fn dec_of(b: [u8], from: u64, to: u64) -> Option<u64> {
+    if from >= to || to > b.len() { return .None }
+    let v: u64 = 0
+    for i in from..to {
+        let c: u8 = b[i]
+        if c < '0' || c > '9' { return .None }
+        if v > 1_844_674_407_370_955_160 { return .None }
+        v = v * 10 + (c - '0').to_u64()
+    }
+    .Some(v)
+}
+
+priv fn words_in(b: [u8], from: u64, to: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let i: u64 = from
+    while i < to {
+        while i < to && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n') { i += 1 }
+        if i >= to { break }
+        let s: u64 = i
+        while i < to && b[i] != ' ' && b[i] != '\t' && b[i] != '\n' { i += 1 }
+        out.push((s, i))
+    }
+    out
+}
+
+priv fn word_dec(b: [u8], w: Vec<(u64, u64)>, k: u64) -> Option<u64> {
+    if k >= w.len() { return .None }
+    let (s, e) = w[k]
+    dec_of(b, s, e)
+}
+
+fn state_of_letter(b: u8) -> rv.core.ProcessState {
+    match b {
+        'R' => .Running,
+        'S' | 'D' | 'W' | 'I' | 'K' => .Sleeping,
+        'T' | 't' => .Stopped,
+        'Z' | 'X' | 'x' => .Zombie,
+        _ => .Unknown,
+    }
+}
+
+/// Parses `/proc/<pid>/stat`. The name sits between the first `(` and the last
+/// `)`: a process may name itself `a) R 1 (`.
+pub fn parse_linux_stat(b: [u8]) -> Option<LinuxStat> {
+    let open: u64 = b.len()
+    for i in 0..b.len() {
+        if b[i] == '(' { open = i; break }
+    }
+    if open >= b.len() { return .None }
+    let close: u64 = b.len()
+    let i: u64 = b.len()
+    while i > 0 {
+        if b[i - 1] == ')' { close = i - 1; break }
+        i -= 1
+    }
+    if close >= b.len() || close < open { return .None }
+    let pid: u64 = dec_of(b, 0, if open > 0 { open - 1 } else { 0 })?
+    let w: Vec<(u64, u64)> = words_in(b, close + 1, b.len())
+    if w.len() < 20 { return .None }
+    let (ss, se) = w[0]
+    if ss >= se { return .None }
+    let ppid: u64 = word_dec(b, w, 1)?
+    let utime: u64 = word_dec(b, w, 11)?
+    let stime: u64 = word_dec(b, w, 12)?
+    let threads: u64 = word_dec(b, w, 17)?
+    let start_ticks: u64 = word_dec(b, w, 19)?
+    if pid > std.u32.MAX.to_u64() || ppid > std.u32.MAX.to_u64() || threads > std.u32.MAX.to_u64() {
+        return .None
+    }
+    .Some(LinuxStat {
+        pid: pid.to_u32(),
+        comm: std.text.from_utf8_lossy(b[open + 1..close]),
+        state: state_of_letter(b[ss]),
+        ppid: ppid.to_u32(),
+        utime,
+        stime,
+        threads: threads.to_u32(),
+        start_ticks,
+    })
+}
+
+priv fn line_end(b: [u8], at: u64) -> u64 {
+    let end: u64 = b.len()
+    for i in at..b.len() {
+        if b[i] == '\n' { end = i; break }
+    }
+    end
+}
+
+/// The first number on the `Key:` line, scaled by 1024 when the unit is `kB`.
+pub fn key_number(b: [u8], key: str) -> Option<u64> {
+    let at: u64 = 0
+    let kb: [u8] = key
+    while at < b.len() {
+        let end: u64 = line_end(b, at)
+        let kl: u64 = kb.len()
+        if end - at > kl && b[at + kl] == ':' && b[at..at + kl].eq(kb) {
+            let w: Vec<(u64, u64)> = words_in(b, at + kl + 1, end)
+            if w.len() == 0 { return .None }
+            let v: u64 = word_dec(b, w, 0)?
+            if w.len() > 1 {
+                let (us, ue) = w[1]
+                if b[us..ue].eq("kB") { return .Some(std.u64.saturating_mul(v, 1024)) }
+            }
+            return .Some(v)
+        }
+        at = end + 1
+    }
+    .None
+}
+
+/// `Uid:` is real, effective, saved, filesystem. The effective id is the one
+/// whose name we show. A missing line is `None`, not uid 0.
+pub fn parse_linux_status(b: [u8]) -> LinuxStatus {
+    let at: u64 = 0
+    let uid: Option<u32> = .None
+    while at < b.len() {
+        let end: u64 = line_end(b, at)
+        if end - at > 4 && b[at..at + 4].eq("Uid:") {
+            let w: Vec<(u64, u64)> = words_in(b, at + 4, end)
+            let effective: Option<u64> = if w.len() > 1 { word_dec(b, w, 1) } else { word_dec(b, w, 0) }
+            if effective is .Some(v) && v <= std.u32.MAX.to_u64() { uid = .Some(v.to_u32()) }
+            break
+        }
+        at = end + 1
+    }
+    LinuxStatus { uid, rss_bytes: key_number(b, "VmRSS") }
+}
+
+/// `/proc/<pid>/cmdline`: NUL-separated words. Invalid UTF-8 becomes U+FFFD.
+pub fn parse_cmdline(b: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let s: u64 = 0
+    let limit: u64 = if b.len() > 65_536 { 65_536 } else { b.len() }
+    for i in 0..limit {
+        if b[i] == 0 {
+            if i > s { out.push(std.text.from_utf8_lossy(b[s..i])) }
+            s = i + 1
+        }
+    }
+    if s < limit { out.push(std.text.from_utf8_lossy(b[s..limit])) }
+    out
+}
+
+/// `/proc/stat`'s `btime` line, Unix seconds. `None` when the line is absent.
+pub fn parse_btime(b: [u8]) -> Option<i64> {
+    let at: u64 = 0
+    while at < b.len() {
+        let end: u64 = line_end(b, at)
+        if end - at > 6 && b[at..at + 6].eq("btime ") {
+            let w: Vec<(u64, u64)> = words_in(b, at + 6, end)
+            if word_dec(b, w, 0) is .Some(v) {
+                if v <= std.i64.MAX.to_u64() { return .Some(v.to_i64()) }
+            }
+            return .None
+        }
+        at = end + 1
+    }
+    .None
+}
+
+/// `/etc/passwd` as uid to name. Blank lines, comments and broken lines are skipped.
+/// The first spelling of a uid wins.
+pub fn parse_passwd(b: [u8]) -> Map<u64, str> {
+    let out: Map<u64, str> = Map.new()
+    let at: u64 = 0
+    while at < b.len() {
+        let end: u64 = line_end(b, at)
+        if at < end && b[at] != '#' {
+            let c1: u64 = end
+            for i in at..end { if b[i] == ':' { c1 = i; break } }
+            let c2: u64 = end
+            for i in c1 + 1..end { if b[i] == ':' { c2 = i; break } }
+            let c3: u64 = end
+            for i in c2 + 1..end { if b[i] == ':' { c3 = i; break } }
+            if c3 < end && c1 > at {
+                if dec_of(b, c2 + 1, c3) is .Some(uid) {
+                    if !out.contains(uid) { out.insert(uid, std.text.from_utf8_lossy(b[at..c1])) }
+                }
+            }
+        }
+        at = end + 1
+    }
+    out
+}
+
+/// The two filesystem reads this file makes. A seam, so tests on any OS can run the
+/// whole scan and change a file between two reads.
+service ProcFiles {
+    fn read(path: str, mut into: std.bytes.Bytes) fails { rv.core.CollectError }
+    fn names(dir: str) -> Vec<str> fails { rv.core.CollectError }
+}
+
+layer SystemProcFiles: ProcFiles needs { std.sys.Fs } {
+    fn read(path: str, mut into: std.bytes.Bytes) fails { rv.core.CollectError } {
+        into.clear()
+        try { std.sys.Fs.read_into(path, mut into)? } catch { std.sys.IoError { kind, .. } => fail from_io(kind) }
+    }
+    fn names(dir: str) -> Vec<str> fails { rv.core.CollectError } {
+        let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { kind, .. } => fail from_io(kind) }
+        let out: Vec<str> = Vec.with_capacity(entries.len())
+        for e in entries { out.push(e.name.clone()) }
+        out
+    }
+}
+
+/// True when `path` was read. For the files a row can do without.
+fn slurp(path: str, mut buf: std.bytes.Bytes) -> bool needs { ProcFiles } {
+    try { ProcFiles.read(path, mut buf)?; true } catch {
+        rv.core.CollectError.Gone | rv.core.CollectError.Denied | rv.core.CollectError.Unsupported
+            | rv.core.CollectError.Malformed | rv.core.CollectError.Os { .. } => false,
+    }
+}
+
+priv fn is_pid_name(name: str) -> bool {
+    if std.text.is_empty(name) { return false }
+    let b: [u8] = name
+    for i in 0..b.len() {
+        if b[i] < '0' || b[i] > '9' { return false }
+    }
+    true
+}
+
+/// `btime`. A missing `/proc/stat` means there is no usable `/proc` here.
+fn linux_boot(mut buf: std.bytes.Bytes) -> i64 needs { ProcFiles } fails { rv.core.CollectError } {
+    try { ProcFiles.read("/proc/stat", mut buf)? } catch {
+        e => {
+            if e is .Gone { fail .Unsupported }
+            fail e
+        }
+    }
+    let .Some(boot) = parse_btime(buf.view_of()) else { fail .Malformed }
+    boot
+}
+
+/// `pid`'s `stat` record. `.Gone` only when the kernel says there is no such process.
+fn linux_stat(pid: u32, mut buf: std.bytes.Bytes) -> LinuxStat needs { ProcFiles } fails { rv.core.CollectError } {
+    ProcFiles.read("/proc/${pid}/stat", mut buf)?
+    let .Some(st) = parse_linux_stat(buf.view_of()) else { fail .Malformed }
+    if st.pid != pid { fail .Malformed }
+    move st
+}
+
+fn row_from_linux(st: LinuxStat, status: LinuxStatus, command: Option<str>, users: Map<u64, str>, boot: i64) -> rv.core.Process {
+    let user: Option<str> = match status.uid {
+        .Some(uid) => users.get_cloned(uid.to_u64()),
+        .None => .None,
+    }
+    let cpu: u64 = std.u64.saturating_mul(std.u64.saturating_add(st.utime, st.stime), 10_000_000)
+    process_row(
+        st.pid,
+        linux_start_us(boot, st.start_ticks),
+        st.ppid,
+        st.comm,
+        command,
+        user,
+        st.state,
+        .Some(st.threads),
+        .Some(cpu),
+        status.rss_bytes,
+    )
+}
+
+/// One reading of every process this user can see. A pid that disappears during the
+/// scan is left out. A `cmdline` or `status` we may not read keeps that field as `None`.
+pub fn read_linux() -> rv.core.ProcessReading needs { std.sys.Fs } fails { rv.core.CollectError } {
+    if !(std.os.target() is .Linux) { fail .Unsupported }
+    provide { SystemProcFiles } { linux_scan()? }
+}
+
+fn linux_scan() -> rv.core.ProcessReading needs { ProcFiles } fails { rv.core.CollectError } {
+    let taken_ns: u64 = std.perf.now_ns()
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192)
+    let boot: i64 = linux_boot(mut buf)?
+    let users: Map<u64, str> = if slurp("/etc/passwd", mut buf) { parse_passwd(buf.view_of()) } else { Map.new() }
+    let names: Vec<str> = ProcFiles.names("/proc")?
+    let procs: Vec<rv.core.Process> = Vec.with_capacity(names.len())
+    // Why a listed pid could not be read, for the case where none could.
+    let why: rv.core.CollectError = .Malformed
+    for name in names {
+        if !is_pid_name(name) { continue }
+        let .Some(wide) = dec_of(name, 0, name.len()) else { continue }
+        if wide > std.i32.MAX.to_u64() { continue }
+        let pid: u32 = wide.to_u32()
+        let st: LinuxStat = try { linux_stat(pid, mut buf)? } catch {
+            e => {
+                if !(e is .Gone) { why = e }
+                continue
+            }
+        }
+        let status: LinuxStatus = if slurp("/proc/${pid}/status", mut buf) {
+            parse_linux_status(buf.view_of())
+        } else {
+            LinuxStatus { uid: .None, rss_bytes: .None }
+        }
+        let command: Option<str> = if slurp("/proc/${pid}/cmdline", mut buf) {
+            command_from_args(parse_cmdline(buf.view_of()))
+        } else {
+            .None
+        }
+        // Three separate reads by pid: if the pid changed hands between them, the
+        // user or command belongs to another process.
+        let still: bool = try { linux_stat(pid, mut buf)?.start_ticks == st.start_ticks } catch {
+            e => {
+                if !(e is .Gone) { why = e }
+                false
+            }
+        }
+        if still { procs.push(row_from_linux(st, status, command, users, boot)) }
+    }
+    // This process is always listed, so no rows is a failed scan.
+    if procs.len() == 0 { fail why }
+    rv.core.ProcessReading { taken_ns, processes: procs }
+}
+
+/// Everything `terminate` checks before `kill`. The process's own start time is read
+/// last, after the slower `/proc/stat`, so that as little as possible happens between
+/// that check and the signal.
+fn linux_confirm(id: rv.core.ProcessId) -> () needs { ProcFiles } fails { rv.core.CollectError } {
+    if termination_refusal(id.pid, std.os.current_pid()) is .Some(e) { fail e }
+    if id.pid > std.i32.MAX.to_u32() { fail .Gone }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192)
+    let boot: i64 = linux_boot(mut buf)?
+    let st: LinuxStat = linux_stat(id.pid, mut buf)?
+    if linux_start_us(boot, st.start_ticks) != id.start_us { fail .Gone }
+}
+
+/// SIGTERM after the start time matches. The pure refusal runs before any
+/// `/proc` read or `kill`.
+pub fn terminate_linux(id: rv.core.ProcessId) -> () needs { std.sys.Fs, UnixOs } fails { rv.core.CollectError } {
+    if !(std.os.target() is .Linux) { fail .Unsupported }
+    provide { SystemProcFiles } { linux_confirm(id)? }
+    // `kill` names a pid, not a process: a pid reused since the check above would get
+    // the signal. `pidfd_open` and `pidfd_send_signal` (Linux 5.3) would close this
+    // gap; they are not used yet.
+    try { let _ = UnixOs.kill(id.pid.to_i32(), LINUX_SIGTERM)? } catch {
+        std.os.Errno { code } => fail from_errno(code),
+    }
+}

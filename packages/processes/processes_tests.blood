@@ -1,12 +1,629 @@
+/// Fixture tests run on every OS. The live tests spawn one child and are the
+/// only callers of `terminate`, always with that child's identity, except for one call
+/// with this process's own pid and a start time that is wrong on purpose: if the refusal
+/// were missing, the start check would still stop it. Fixtures spell offsets as numbers,
+/// not with the decoder's constants, so a wrong constant fails.
 namespace rv.processes
 
-test "stubs are unsupported on every OS" {
-    provide { std.sys.Fs.Empty, rv.processes.Live, rv.processes.control.Live } {
-        // The stubs never read or signal anything: every OS answers `.Unsupported`.
-        let list: Option<rv.core.CollectError> = try { let _ = rv.core.Processes.read()?; .None } catch { e => .Some(e) }
-        assert list is .Some(.Unsupported)
-        let id = rv.core.ProcessId { pid: 42, start_us: 0 }
-        let kill: Option<rv.core.CollectError> = try { let _ = rv.core.ProcessControl.terminate(id)?; .None } catch { e => .Some(e) }
-        assert kill is .Some(.Unsupported)
+fn bytes_of(s: str) -> std.bytes.Bytes {
+    let buf = std.bytes.Bytes.new()
+    std.bytes.Bytes.push_str(mut buf, s)
+    buf
+}
+
+test "termination refusal is pure" {
+    let me: u32 = std.os.current_pid()
+    assert termination_refusal(0, me) is .Some(.Denied)
+    assert termination_refusal(1, me) is .Some(.Denied)
+    assert termination_refusal(4, me) is .Some(.Denied)
+    assert termination_refusal(me, me) is .Some(.Denied)
+    if me != 42 { assert termination_refusal(42, me) is .None }
+    assert start_us_of(1_700_000_000, 250) == start_us_of(1_700_000_000, 250)
+    assert start_us_of(1_700_000_000, 2_000_000) == std.i64.saturating_mul(1_700_000_000, 1_000_000)
+}
+
+test "untrusted text drops controls and keeps the rest" {
+    let raw = "o"
+    std.text.push_scalar(mut raw, 0x1B)
+    std.text.push_scalar(mut raw, 0x00E9)
+    std.text.push(mut raw, "k")
+    let cleaned = sanitize_text(raw)
+    assert std.text.decode_char(cleaned, 0).c == 0x6F
+    let second = std.text.decode_char(cleaned, 1)
+    assert second.c == 0x00E9
+    assert std.text.decode_char(cleaned, 1 + second.len).c == 0x6B
+    assert sanitize_text("a\nb\tc") == "a b c"
+    assert clean_optional("") is .None
+    assert clean_optional("\n\t") is .None
+    assert command_from_args([]) is .None
+    let args: Vec<str> = ["app", "one"]
+    assert command_from_args(args) == .Some("app one")
+}
+
+test "linux stat uses the last parenthesis and rejects a bad counter" {
+    let good = bytes_of("42 (a) R 1 () S 7 0 0 0 0 0 0 0 0 0 10 20 0 0 0 0 4 0 250\n")
+    let .Some(st) = parse_linux_stat(good.view_of()) else { assert false; return }
+    assert st.pid == 42
+    assert st.comm == "a) R 1 ("
+    assert st.state is .Sleeping
+    assert st.ppid == 7
+    assert st.utime == 10
+    assert st.stime == 20
+    assert st.threads == 4
+    assert st.start_ticks == 250
+    assert linux_start_us(1000, 250) == 1_002_500_000
+    let bad = bytes_of("42 (ok) R zz 1\n")
+    assert parse_linux_stat(bad.view_of()) is .None
+}
+
+test "linux status, cmdline and passwd do not invent zeros" {
+    let status = bytes_of("Name:\tx\nUid:\t0\t1000\t1000\t1000\nVmRSS:\t12 kB\n")
+    let parsed = parse_linux_status(status.view_of())
+    assert parsed.uid == .Some(1000)
+    assert parsed.rss_bytes == .Some(12_288)
+    let missing = bytes_of("Name:\tkthread\n")
+    let bare = parse_linux_status(missing.view_of())
+    assert bare.uid is .None
+    assert bare.rss_bytes is .None
+    let cmd = std.bytes.Bytes.new()
+    std.bytes.Bytes.push_byte(mut cmd, 0xFF)
+    std.bytes.Bytes.push_byte(mut cmd, 0)
+    std.bytes.Bytes.push_byte(mut cmd, 'a')
+    let words = parse_cmdline(cmd.view_of())
+    assert words.len() == 2
+    assert words[1] == "a"
+    assert std.text.decode_char(words[0], 0).c == 0xFFFD
+    let pw = bytes_of("# skip\n\napp:x:1000:1000::/home/app:/bin/sh\napp:x:1000:9:dup\nother:x:7:7::/:/bin/sh\n")
+    let users = parse_passwd(pw.view_of())
+    assert users.get_cloned(1000) == .Some("app")
+    assert users.get_cloned(7) == .Some("other")
+    assert parse_btime(bytes_of("cpu 1 2 3\nbtime 1700000000\n")) == .Some(1_700_000_000)
+    assert parse_btime(bytes_of("cpu 1\n")) is .None
+}
+
+test "darwin records stay None until task info arrives" {
+    assert darwin_state(1) is .Sleeping
+    assert darwin_state(2) is .Running
+    assert darwin_state(4) is .Stopped
+    assert darwin_state(5) is .Zombie
+    assert darwin_state(9) is .Unknown
+    let short = std.bytes.Bytes.zeroed(16)
+    let users: Map<u64, str> = Map.new()
+    users.insert(501, "app")
+    assert darwin_kinfo(short.view_of(), users) is .None
+    let rec = kinfo_record(42, 7, 501, 1_700_000_000)
+    std.bytes.Bytes.set(mut rec, 244, 0xFF)
+    let .Some(row) = darwin_kinfo(rec.view_of(), users) else { assert false; return }
+    assert row.user == .Some("app")
+    assert row.id.pid == 42
+    assert row.id.start_us == start_us_of(1_700_000_000, 250)
+    assert row.parent == 7
+    assert row.state is .Running
+    assert row.threads is .None
+    assert row.cpu_ns is .None
+    assert row.memory is .None
+    assert std.text.decode_char(row.name, 1).c == 0xFFFD
+    let ti = std.bytes.Bytes.zeroed(96)
+    std.bytes.Bytes.put_u64_le(mut ti, 8, 4096)
+    std.bytes.Bytes.put_u64_le(mut ti, 16, 300)
+    std.bytes.Bytes.put_u64_le(mut ti, 24, 1)
+    std.bytes.Bytes.put_u32_le(mut ti, 84, 2)
+    std.bytes.Bytes.put_u32_le(mut ti, 88, 0)
+    let owned = process_row(42, row.id.start_us, 7, "a", .None, .None, .Running, .None, .None, .None)
+    darwin_apply_task(mut owned, ti.view_of(), DarwinTimebase { numer: 0, denom: 0 })
+    assert owned.memory == .Some(4096)
+    assert owned.threads == .Some(2)
+    assert owned.cpu_ns is .None
+    assert owned.state is .Sleeping
+    darwin_apply_task(mut owned, ti.view_of(), DarwinTimebase { numer: 1, denom: 1 })
+    assert owned.cpu_ns == .Some(301)
+    // Apple silicon ticks at 24 MHz: 125/3 ns each. 301 ticks are 12541.67 ns.
+    darwin_apply_task(mut owned, ti.view_of(), DarwinTimebase { numer: 125, denom: 3 })
+    assert owned.cpu_ns == .Some(12_541)
+    let args = std.bytes.Bytes.new()
+    std.bytes.Bytes.push_u32_le(mut args, 1)
+    std.bytes.Bytes.push_str(mut args, "app")
+    std.bytes.Bytes.push_byte(mut args, 0)
+    std.bytes.Bytes.push_byte(mut args, 0)
+    std.bytes.Bytes.push_byte(mut args, 0xFF)
+    std.bytes.Bytes.push_byte(mut args, 0)
+    let got = darwin_procargs(args.view_of())
+    assert got.len() == 1
+    assert std.text.decode_char(got[0], 0).c == 0xFFFD
+}
+
+test "a complete darwin argument record stops before the environment" {
+    let args = std.bytes.Bytes.new()
+    std.bytes.Bytes.push_u32_le(mut args, 3)
+    for word in ["/bin/app", "app", "", "last", "TOKEN=secret"] {
+        std.bytes.Bytes.push_str(mut args, word)
+        std.bytes.Bytes.push_byte(mut args, 0)
+    }
+    let got = darwin_procargs(args.view_of())
+    assert got.len() == 2
+    assert got[0] == "app"
+    assert got[1] == "last"
+    assert darwin_command(args.view_of(), args.len()) == .Some("app last")
+}
+
+test "a cut darwin argument record gives no command, never environment text" {
+    // What the kernel returns when the data does not fit: argc, then the end of it.
+    let cut = std.bytes.Bytes.new()
+    std.bytes.Bytes.push_u32_le(mut cut, 2)
+    while cut.len() < ARGS_CAP {
+        std.bytes.Bytes.push_str(mut cut, "TOKEN=secret")
+        std.bytes.Bytes.push_byte(mut cut, 0)
+    }
+    assert darwin_command(cut.view_of()[0..ARGS_CAP], ARGS_CAP) is .None
+    // A length past the buffer is not trusted either.
+    assert darwin_command(cut.view_of()[0..64], 65) is .None
+}
+
+test "only a missing file reads as a process that is gone" {
+    assert from_io(.NotFound) is .Gone
+    assert from_io(.Other { code: 3 }) is .Gone
+    assert from_io(.Denied) is .Denied
+    assert from_io(.NotPermitted) is .Denied
+    assert from_io(.Other { code: 24 }) == .Os { code: 24 }
+}
+
+fn seed(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+test "a linux scan reads every field and skips what is not a process" {
+    provide { std.sys.MemFs } {
+        for dir in ["/proc/42", "/proc/43", "/proc/self", "/etc"] { std.sys.Fs.make_dir_all(dir)? }
+        seed("/proc/stat", "cpu 1 2\nbtime 1000\n")?
+        seed("/etc/passwd", "app:x:1000:1000::/:/bin/sh\n")?
+        // Pid 43 has a directory and no `stat`: it ended after the listing.
+        seed("/proc/42/stat", linux_line(42, 250))?
+        seed("/proc/42/status", "Uid:\t1000\t1000\t1000\t1000\nVmRSS:\t12 kB\n")?
+        seed("/proc/42/cmdline", "app\0--one\0")?
+        provide { SystemProcFiles } {
+            let r = linux_scan()?
+            assert r.processes.len() == 1
+            let p = r.processes[0]
+            assert p.id == rv.core.ProcessId { pid: 42, start_us: 1_002_500_000 }
+            assert p.parent == 7
+            assert p.cpu_ns == .Some(300_000_000)
+            assert p.threads == .Some(4)
+            assert p.memory == .Some(12_288)
+            assert p.user == .Some("app")
+            assert p.command == .Some("app --one")
+            assert linux_check(p.id) is .None
+            assert linux_check(rv.core.ProcessId { pid: 42, start_us: 1 }) is .Some(.Gone)
+            assert linux_check(rv.core.ProcessId { pid: 43, start_us: 1 }) is .Some(.Gone)
+            assert linux_check(rv.core.ProcessId { pid: 4, start_us: 1 }) is .Some(.Denied)
+        }
+    }
+}
+
+fn linux_line(pid: u32, start: u64) -> str {
+    "${pid} (app) S 7 0 0 0 0 0 0 0 0 0 10 20 0 0 0 0 4 0 ${start}\n"
+}
+
+fn linux_check(id: rv.core.ProcessId) -> Option<rv.core.CollectError> needs { ProcFiles } {
+    try { linux_confirm(id)?; .None } catch { e => .Some(e) }
+}
+
+fn linux_scan_error() -> Option<rv.core.CollectError> needs { ProcFiles } {
+    try { let _ = linux_scan()?; .None } catch { e => .Some(e) }
+}
+
+/// Two processes, 42 and 50. Pid 42 is reused right after its `cmdline` is read.
+layer ReusedProc(): ProcFiles {
+    let reused: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    fn read(path: str, mut into: std.bytes.Bytes) fails { rv.core.CollectError } {
+        into.clear()
+        let start: u64 = if reused.load(.Acquire) { 999 } else { 250 }
+        if path == "/proc/stat" { into.push_str("btime 1000\n") }
+        else if path == "/proc/42/stat" { into.push_str(linux_line(42, start)) }
+        else if path == "/proc/50/stat" { into.push_str(linux_line(50, 300)) }
+        else if path == "/proc/42/cmdline" { reused.store(true, .Release); into.push_str("other") }
+        else { fail .Denied }
+    }
+    fn names(_dir: str) -> Vec<str> fails { rv.core.CollectError } { ["42", "50"] }
+}
+
+/// A `/proc` that lists a process whose `stat` fails with `EMFILE`, or is forbidden
+/// (`hidepid=1`) for pid 43.
+layer BrokenProc: ProcFiles {
+    fn read(path: str, mut into: std.bytes.Bytes) fails { rv.core.CollectError } {
+        into.clear()
+        if path == "/proc/stat" { into.push_str("btime 1000\n") }
+        else if path == "/proc/43/stat" { fail .Denied }
+        else { fail .Os { code: 24 } }
+    }
+    fn names(_dir: str) -> Vec<str> fails { rv.core.CollectError } { ["42"] }
+}
+
+/// Records whether the process's own `stat` was the last file read.
+service ReadOrder { fn stat_was_last() -> bool }
+layer OrderedProc(): ProcFiles, ReadOrder {
+    let own_last: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    fn read(path: str, mut into: std.bytes.Bytes) fails { rv.core.CollectError } {
+        into.clear()
+        own_last.store(path == "/proc/42/stat", .Release)
+        into.push_str(if path == "/proc/stat" { "btime 1000\n" } else { linux_line(42, 250) })
+    }
+    fn names(_dir: str) -> Vec<str> fails { rv.core.CollectError } { [] }
+    fn stat_was_last() -> bool { own_last.load(.Acquire) }
+}
+
+test "a linux pid reused during the scan leaves no mixed row" {
+    provide { ReusedProc } {
+        let r = linux_scan()?
+        assert r.processes.len() == 1
+        assert r.processes[0].id.pid == 50
+        assert r.processes[0].command is .None
+    }
+}
+
+test "linux read failures are errors, not missing processes" {
+    provide { BrokenProc } {
+        assert linux_scan_error() == .Some(.Os { code: 24 })
+        assert linux_check(rv.core.ProcessId { pid: 42, start_us: 1 }) == .Some(.Os { code: 24 })
+        assert linux_check(rv.core.ProcessId { pid: 43, start_us: 1 }) is .Some(.Denied)
+    }
+}
+
+test "linux terminate reads the start time last" {
+    provide { OrderedProc } {
+        assert linux_check(rv.core.ProcessId { pid: 42, start_us: 1_002_500_000 }) is .None
+        assert ReadOrder.stat_was_last()
+        assert linux_scan_error() is .Some(.Malformed)
+    }
+}
+
+/// A `kinfo_proc` at the offsets of the macOS SDK.
+fn kinfo_record(pid: u32, ppid: u32, euid: u32, start: u64) -> std.bytes.Bytes {
+    let rec = std.bytes.Bytes.zeroed(648)
+    std.bytes.Bytes.put_u64_le(mut rec, 0, start)
+    std.bytes.Bytes.put_u32_le(mut rec, 8, 250)
+    std.bytes.Bytes.set(mut rec, 36, 2)
+    std.bytes.Bytes.put_u32_le(mut rec, 40, pid)
+    std.bytes.Bytes.set(mut rec, 243, 'a')
+    std.bytes.Bytes.put_u32_le(mut rec, 420, euid)
+    std.bytes.Bytes.put_u32_le(mut rec, 560, ppid)
+    rec
+}
+
+/// Pids 42, 50 and 51. Pid 42 is reused when its arguments are read; 50 is not ours
+/// to inspect; 51 does not exist; asking for 52 is forbidden.
+layer FakeDarwin(): DarwinCalls {
+    let reused: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    fn list_pids(mut pids: [i32], _bytes: i32) -> i32 {
+        pids[0] = 42
+        pids[1] = 50
+        pids[2] = 51
+        3
+    }
+    fn kinfo(pid: i32, mut rec: std.bytes.Bytes) fails { rv.core.CollectError } {
+        rec.clear()
+        if pid == 52 { fail .Denied }
+        let start: u64 = if pid == 42 && reused.load(.Acquire) { 2000 } else { 1000 }
+        if pid != 51 { rec.push_bytes(kinfo_record(pid.to_u32(), 7, 501, start).view_of()) }
+    }
+    fn task(_pid: i32, mut _ti: std.bytes.Bytes) -> bool { false }
+    fn args(pid: i32, mut args: std.bytes.Bytes) -> u64 {
+        if pid != 42 { return 0 }
+        reused.store(true, .Release)
+        args.clear()
+        std.bytes.Bytes.push_u32_le(mut args, 1)
+        args.push_str("/bin/other\0other\0")
+        args.len()
+    }
+}
+
+/// libproc's answer when the kernel refuses the listing.
+layer NoDarwinList: DarwinCalls {
+    fn list_pids(mut _pids: [i32], _bytes: i32) -> i32 { 0 }
+    fn kinfo(_pid: i32, mut _rec: std.bytes.Bytes) fails { rv.core.CollectError } { fail .Unsupported }
+    fn task(_pid: i32, mut _ti: std.bytes.Bytes) -> bool { false }
+    fn args(_pid: i32, mut _args: std.bytes.Bytes) -> u64 { 0 }
+}
+
+fn darwin_check(id: rv.core.ProcessId) -> Option<rv.core.CollectError> needs { DarwinCalls } {
+    try { darwin_confirm(id)?; .None } catch { e => .Some(e) }
+}
+
+test "a darwin scan drops a reused pid and keeps one it may not inspect" {
+    let users: Map<u64, str> = Map.new()
+    provide { FakeDarwin } {
+        let r = darwin_scan(users, DarwinTimebase { numer: 125, denom: 3 })?
+        assert r.processes.len() == 1
+        assert r.processes[0].id == rv.core.ProcessId { pid: 50, start_us: 1_000_000_250 }
+        assert r.processes[0].cpu_ns is .None
+        assert r.processes[0].command is .None
+        assert darwin_check(rv.core.ProcessId { pid: 50, start_us: 1_000_000_250 }) is .None
+        assert darwin_check(rv.core.ProcessId { pid: 50, start_us: 1 }) is .Some(.Gone)
+        assert darwin_check(rv.core.ProcessId { pid: 51, start_us: 1 }) is .Some(.Gone)
+        assert darwin_check(rv.core.ProcessId { pid: 52, start_us: 1 }) is .Some(.Denied)
+    }
+}
+
+test "a refused darwin listing is an error, not an empty list" {
+    let users: Map<u64, str> = Map.new()
+    provide { NoDarwinList } {
+        let got: Option<rv.core.CollectError> = try { let _ = darwin_scan(users, DarwinTimebase { numer: 1, denom: 1 })?; .None } catch { e => .Some(e) }
+        assert got is .Some(.Malformed)
+        let listed: Option<rv.core.CollectError> = try { let _ = darwin_list_pids()?; .None } catch { e => .Some(e) }
+        assert listed is .Some(.Malformed)
+    }
+}
+
+test "a windows pid that OpenProcess would round down is refused" {
+    assert windows_pid_exact(8)
+    assert !windows_pid_exact(5)
+    assert !windows_pid_exact(6)
+    assert !windows_pid_exact(4096 + 3)
+}
+
+test "windows decoders keep identity and do not trap on bad utf-16" {
+    assert start_us_from_filetime(116_444_736_000_000_000, 99) == 0
+    assert start_us_from_filetime(116_444_736_000_000_000 + 10_000_000, 99) == 1_000_000
+    assert start_us_from_filetime(0, 99) == 99
+    let odd = std.bytes.Bytes.new()
+    std.bytes.Bytes.push_byte(mut odd, 0x00)
+    std.bytes.Bytes.push_byte(mut odd, 0xD8)
+    std.bytes.Bytes.push_byte(mut odd, 0x41)
+    let wide = windows_utf16le_lossy(odd.view_of())
+    assert std.text.decode_char(wide, 0).c == 0xFFFD
+    let wild = std.bytes.Bytes.zeroed(16)
+    std.bytes.Bytes.put_u16_le(mut wild, 0, 2)
+    std.bytes.Bytes.put_u64_le(mut wild, 8, 0xFFFF)
+    assert windows_unicode_string(wild.view_of(), 0, 0x1000) is .None
+    let threads = std.bytes.Bytes.zeroed(80)
+    std.bytes.Bytes.put_u32_le(mut threads, 68, 2)
+    assert windows_thread_state(10, 1, threads.view_of()) is .Running
+    std.bytes.Bytes.put_u32_le(mut threads, 68, 5)
+    std.bytes.Bytes.put_u32_le(mut threads, 72, 5)
+    assert windows_thread_state(10, 1, threads.view_of()) is .Stopped
+    assert windows_thread_state(0, 1, threads.view_of()) is .Sleeping
+    assert windows_thread_state(10, 0, threads.view_of()) is .Unknown
+    let sid = std.bytes.Bytes.new()
+    std.bytes.Bytes.push_byte(mut sid, 1)
+    std.bytes.Bytes.push_byte(mut sid, 1)
+    std.bytes.Bytes.push_byte(mut sid, 0)
+    std.bytes.Bytes.push_byte(mut sid, 0)
+    std.bytes.Bytes.push_byte(mut sid, 0)
+    std.bytes.Bytes.push_byte(mut sid, 0)
+    std.bytes.Bytes.push_byte(mut sid, 0)
+    std.bytes.Bytes.push_byte(mut sid, 5)
+    std.bytes.Bytes.push_u32_le(mut sid, 18)
+    assert windows_well_known_sid_name(sid.view_of()) == .Some("SYSTEM")
+    assert windows_sid_key(sid.view_of()) == "S-1-5-18"
+    std.bytes.Bytes.put_u32_le(mut sid, 8, 19)
+    assert windows_well_known_sid_name(sid.view_of()) == .Some("LOCAL SERVICE")
+    std.bytes.Bytes.put_u32_le(mut sid, 8, 20)
+    assert windows_well_known_sid_name(sid.view_of()) == .Some("NETWORK SERVICE")
+    let snap = std.bytes.Bytes.zeroed(260)
+    let base: u64 = 0x1000
+    std.bytes.Bytes.put_u32_le(mut snap, 4, 0)
+    std.bytes.Bytes.put_u64_le(mut snap, 32, 116_444_736_000_000_000 + 50_000_000)
+    std.bytes.Bytes.put_u64_le(mut snap, 40, 10)
+    std.bytes.Bytes.put_u64_le(mut snap, 48, 7)
+    std.bytes.Bytes.put_u16_le(mut snap, 56, 4)
+    std.bytes.Bytes.put_u64_le(mut snap, 64, base + 256)
+    std.bytes.Bytes.put_u64_le(mut snap, 80, 42)
+    std.bytes.Bytes.put_u64_le(mut snap, 88, 7)
+    std.bytes.Bytes.put_u64_le(mut snap, 144, 4096)
+    std.bytes.Bytes.set(mut snap, 256, 0x68)
+    std.bytes.Bytes.set(mut snap, 258, 0x69)
+    let rows = windows_processes(snap.view_of(), base, 123)
+    assert rows.len() == 1
+    assert rows[0].id.pid == 42
+    assert rows[0].id.start_us == 5_000_000
+    assert rows[0].parent == 7
+    assert rows[0].name == "hi"
+    assert rows[0].cpu_ns == .Some(1700)
+    assert rows[0].memory == .Some(4096)
+    assert rows[0].threads == .Some(0)
+    assert rows[0].state is .Unknown
+    assert rows[0].command is .None
+    assert rows[0].user is .None
+    let idle = std.bytes.Bytes.zeroed(256)
+    std.bytes.Bytes.put_u64_le(mut idle, 48, 99)
+    std.bytes.Bytes.put_u64_le(mut idle, 144, 99)
+    let idle_rows = windows_processes(idle.view_of(), base, 50)
+    assert idle_rows.len() == 1
+    assert idle_rows[0].id.pid == 0
+    assert idle_rows[0].name == "System Idle Process"
+    assert idle_rows[0].cpu_ns is .None
+    assert idle_rows[0].memory is .None
+    assert idle_rows[0].id.start_us == 50
+    let broken = std.bytes.Bytes.zeroed(256)
+    std.bytes.Bytes.put_u32_le(mut broken, 0, 4)
+    assert windows_processes(broken.view_of(), base, 0).len() == 0
+}
+
+test "the list contains this process" {
+    if std.os.target() is .Wasm { return }
+    provide { std.sys.SystemFs, rv.processes.Live } {
+        let me: u32 = std.os.current_pid()
+        let reading: rv.core.ProcessReading = rv.core.ProcessReading {}
+        // The scans before the last one are this process's CPU time.
+        for _run in 0..3u64 {
+            reading = try { rv.core.Processes.read()? } catch {
+                _ => { assert false; return }
+            }
+        }
+        let pids: Vec<u32> = []
+        let saw: bool = false
+        let parent: u32 = 0
+        let cpu_ok: bool = false
+        for p in reading.processes {
+            pids.push(p.id.pid)
+            if p.id.pid == me {
+                saw = true
+                parent = p.parent
+                cpu_ok = match p.cpu_ns {
+                    // Linux and macOS scans can be shorter than one accounting tick.
+                    .Some(ns) => ns < 600_000_000_000 && (ns > 0 || !(std.os.target() is .Windows)),
+                    .None => false,
+                }
+            }
+        }
+        assert saw
+        assert cpu_ok
+        let parent_ok: bool = parent == 0 || parent == 4
+        if !parent_ok {
+            for pid in pids {
+                if pid == parent { parent_ok = true }
+            }
+        }
+        assert parent_ok
+    }
+}
+
+test "a windows scan of 300 processes takes under 100 ms" {
+    provide { std.sys.SystemFs, rv.processes.Live } {
+        if !(std.os.target() is .Windows) { std.test.skip("the limit is for Windows"); return }
+        // Best of three: the machine running the tests is busy with other work too.
+        let elapsed: u64 = std.u64.MAX
+        let count: u64 = 0
+        for _run in 0..3u64 {
+            let t0: u64 = std.perf.now_ns()
+            count = rv.core.Processes.read()?.processes.len()
+            let took: u64 = std.perf.now_ns() - t0
+            dbg(took)
+            if took < elapsed { elapsed = took }
+        }
+        dbg(count)
+        if count < 300 { std.test.skip("fewer than 300 processes: the limit was not checked"); return }
+        assert elapsed < 100_000_000
+    }
+}
+
+test "terminate refuses this process before any other check" {
+    if std.os.target() is .Wasm { return }
+    provide { std.sys.SystemFs, rv.processes.control.Live } {
+        // The start time is wrong on purpose: without the refusal the answer is `.Gone`.
+        let me = rv.core.ProcessId { pid: std.os.current_pid(), start_us: -1 }
+        let got: Option<rv.core.CollectError> = try { rv.core.ProcessControl.terminate(me)?; .None } catch { e => .Some(e) }
+        assert got is .Some(.Denied)
+    }
+}
+
+test "a child we started dies, and a stale id leaves it alive" {
+    if std.os.target() is .Wasm { return }
+    provide { std.sys.SystemFs, std.sys.SystemProcess, rv.processes.Live, rv.processes.control.Live } {
+        let me: u32 = std.os.current_pid()
+        let prog: str = match std.os.target() {
+            .Windows => "C:/Windows/System32/ping.exe",
+            .Linux => "/bin/sleep",
+            .MacOs => "/bin/sleep",
+            .Wasm => "/bin/sleep",
+        }
+        let cmd = std.sys.command(prog)
+        if std.os.target() is .Windows {
+            std.sys.arg(mut cmd, "-n")
+            std.sys.arg(mut cmd, "30")
+            std.sys.arg(mut cmd, "localhost")
+        } else {
+            std.sys.arg(mut cmd, "30")
+        }
+        let child: std.sys.IoChild = try {
+            std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        } catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        let child_pid: u32 = std.sys.IoChild.pid(child)
+        if termination_refusal(child_pid, me) is .Some(_) {
+            std.sys.IoChild.abort(move child)
+            assert false
+            return
+        }
+        let found: Option<rv.core.ProcessId> = .None
+        let parent_ok: bool = false
+        let cpu_ok: bool = false
+        let command_ok: bool = false
+        let user_ok: bool = false
+        let memory_ok: bool = false
+        for _attempt in 0..4u64 {
+            let reading: rv.core.ProcessReading = try { rv.core.Processes.read()? } catch {
+                _ => {
+                    std.sys.IoChild.abort(move child)
+                    assert false
+                    return
+                }
+            }
+            for p in reading.processes {
+                if p.id.pid == child_pid {
+                    found = .Some(p.id)
+                    parent_ok = p.parent == me
+                    // Our own child: nothing may stop us from reading these.
+                    command_ok = std.text.contains(p.command ?? "", "30")
+                    user_ok = p.user is .Some(_) || !(std.os.target() is .Windows)
+                    memory_ok = (p.memory ?? 0) > 0
+                    cpu_ok = match p.cpu_ns {
+                        .Some(ns) => ns < 600_000_000_000,
+                        .None => false,
+                    }
+                }
+            }
+            if found is .Some(_) { break }
+        }
+        let id: rv.core.ProcessId = match found {
+            .Some(v) => v,
+            .None => {
+                std.sys.IoChild.abort(move child)
+                assert false
+                return
+            },
+        }
+        let bumped: i64 = if id.start_us < std.i64.MAX { id.start_us + 1 } else { id.start_us - 1 }
+        let stale = rv.core.ProcessId { pid: id.pid, start_us: bumped }
+        let stale_err: Option<rv.core.CollectError> = try {
+            rv.core.ProcessControl.terminate(stale)?
+            .None
+        } catch { e => .Some(e) }
+        // `OpenProcess` rounds this pid down to the child, whose start time matches.
+        let rounded_err: Option<rv.core.CollectError> = if std.os.target() is .Windows {
+            let rounded = rv.core.ProcessId { pid: id.pid + 1, start_us: id.start_us }
+            try { rv.core.ProcessControl.terminate(rounded)?; .None } catch { e => .Some(e) }
+        } else {
+            .Some(.Gone)
+        }
+        let still_alive: bool = try {
+            std.sys.IoChild.try_wait(mut child)? is .None
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        let kill_err: Option<rv.core.CollectError> = try {
+            rv.core.ProcessControl.terminate(id)?
+            .None
+        } catch { e => .Some(e) }
+        let ended: bool = try {
+            std.sys.IoChild.wait_within(mut child, 2_000_000_000)? is .Some(_)
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        // The child is still held open here, so on Windows its pid and start time
+        // still answer: an exited process must read as gone, not as denied.
+        let again_err: Option<rv.core.CollectError> = try {
+            rv.core.ProcessControl.terminate(id)?
+            .None
+        } catch { e => .Some(e) }
+        let still_listed: bool = false
+        let after: rv.core.ProcessReading = rv.core.Processes.read() ?? rv.core.ProcessReading {}
+        for p in after.processes {
+            if p.id == id { still_listed = true }
+        }
+        std.sys.IoChild.abort(move child)
+        assert again_err is .Some(.Gone)
+        assert after.processes.len() > 0
+        assert !still_listed
+        assert stale_err is .Some(.Gone)
+        assert rounded_err is .Some(.Gone)
+        assert command_ok
+        assert user_ok
+        assert memory_ok
+        assert still_alive
+        assert parent_ok
+        assert cpu_ok
+        assert kill_err is .None
+        assert ended
     }
 }

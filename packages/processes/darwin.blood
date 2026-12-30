@@ -1,0 +1,301 @@
+// Process-table decoders adapted from Anomaly's `apps/bpm` at tag v0.0.28.
+// Copyright (c) 2026 Anomaly, MIT License. See THIRD_PARTY.md.
+///
+/// Darwin records are plain byte arithmetic over the kernel's layouts (offsets
+/// from the arm64 macOS 26 SDK, as in bpm 0.0.28). Not re-checked on a Mac.
+namespace rv.processes
+
+pub shareable extern service DarwinOs {
+    @target(os: "macos")
+    priv fn list_pids(@ptr mut pids: [i32], bytes: i32) -> i32 = "proc_listallpids";
+    @target(os: "macos")
+    priv fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, mut buf: [u8]) -> i32 = "proc_pidinfo";
+    @target(os: "macos")
+    priv fn sysctl_kinfo(mut mib: [i32], mut out: DarwinKinfoBuf, mut len: u64, newp: u64, newlen: u64) -> i32 fails { std.os.Errno } = "sysctl";
+    @target(os: "macos")
+    priv fn sysctl_args(mut mib: [i32], mut out: DarwinArgsBuf, mut len: u64, newp: u64, newlen: u64) -> i32 fails { std.os.Errno } = "sysctl";
+    @target(os: "macos")
+    priv fn mach_timebase(mut info: DarwinTimebase) -> i32 = "mach_timebase_info";
+    @target(os: "macos")
+    priv fn kill(pid: i32, sig: i32) -> i32 fails { std.os.Errno } = "kill";
+}
+
+/// `sizeof(struct kinfo_proc)` on 64-bit Darwin, and the fields this reads.
+pub const KINFO_SIZE: u64 = 648
+priv const KI_START_SEC: u64 = 0
+priv const KI_START_USEC: u64 = 8
+priv const KI_STAT: u64 = 36
+priv const KI_PID: u64 = 40
+priv const KI_COMM: u64 = 243
+priv const KI_COMM_LEN: u64 = 17
+priv const KI_EUID: u64 = 420
+priv const KI_PPID: u64 = 560
+
+/// `sizeof(struct proc_taskinfo)` and its fields.
+pub const TASKINFO_SIZE: u64 = 96
+priv const TI_RESIDENT: u64 = 8
+priv const TI_USER: u64 = 16
+priv const TI_SYSTEM: u64 = 24
+priv const TI_THREADS: u64 = 84
+priv const TI_RUNNING: u64 = 88
+
+priv const CTL_KERN: i32 = 1
+priv const KERN_PROC: i32 = 14
+priv const KERN_PROC_PID: i32 = 1
+priv const KERN_PROCARGS2: i32 = 49
+priv const PROC_PIDTASKINFO: i32 = 4
+priv const PID_BYTES: u64 = 4
+priv const PID_INIT_CAP: u64 = 4096
+priv const PID_MAX_CAP: u64 = 1_048_576
+priv const PID_MAX_TRIES: u64 = 16
+priv const DARWIN_SIGTERM: i32 = 15
+/// Bytes asked of `KERN_PROCARGS2`. An answer this long was cut: see `darwin_command`.
+pub const ARGS_CAP: u64 = 16384
+
+@derive(Copy)
+@repr(C)
+priv struct DarwinTimebase { numer: u32, denom: u32 }
+
+@repr(C)
+priv struct DarwinKinfoBuf { b: [u8; 648] }
+
+@repr(C)
+priv struct DarwinArgsBuf { b: [u8; 16384] }
+
+/// `p_stat` `SIDL`..`SZOMB`. There is no Idle variant on the contract; a
+/// being-created process is not running yet, so it is Sleeping.
+pub fn darwin_state(stat: u8) -> rv.core.ProcessState {
+    match stat {
+        1 => .Sleeping,
+        2 => .Running,
+        3 => .Sleeping,
+        4 => .Stopped,
+        5 => .Zombie,
+        _ => .Unknown,
+    }
+}
+
+/// One `kinfo_proc`. CPU, memory and threads are not in this record; they stay
+/// `None` until `proc_taskinfo` fills them. Every process answers `kinfo`,
+/// including ones this user may not inspect. `users` names the effective uid.
+pub fn darwin_kinfo(rec: [u8], users: Map<u64, str>) -> Option<rv.core.Process> {
+    if rec.len() < KINFO_SIZE { return .None }
+    let comm_end: u64 = KI_COMM + KI_COMM_LEN
+    for i in KI_COMM..KI_COMM + KI_COMM_LEN {
+        if rec[i] == 0 { comm_end = i; break }
+    }
+    let raw_usec: u32 = le_u32(rec, KI_START_USEC)
+    let sec: i64 = le_u64(rec, KI_START_SEC).to_i64()
+    .Some(process_row(
+        le_u32(rec, KI_PID),
+        start_us_of(sec, if raw_usec < 1_000_000 { raw_usec } else { 0 }),
+        le_u32(rec, KI_PPID),
+        std.text.from_utf8_lossy(rec[KI_COMM..comm_end]),
+        .None,
+        users.get_cloned(le_u32(rec, KI_EUID).to_u64()),
+        darwin_state(rec[KI_STAT]),
+        .None,
+        .None,
+        .None,
+    ))
+}
+
+/// Fills threads, resident bytes and CPU nanoseconds from `proc_taskinfo`.
+/// CPU stays `None` when the timebase is missing: a 1:1 scale would be invented.
+pub fn darwin_apply_task(mut p: rv.core.Process, ti: [u8], tb: DarwinTimebase) {
+    if ti.len() < TASKINFO_SIZE { return }
+    p.memory = .Some(le_u64(ti, TI_RESIDENT))
+    p.threads = .Some(le_u32(ti, TI_THREADS))
+    if p.state is .Running && le_u32(ti, TI_RUNNING) == 0 { p.state = .Sleeping }
+    if tb.denom == 0 || tb.numer == 0 { return }
+    let ticks: u64 = std.u64.saturating_add(le_u64(ti, TI_USER), le_u64(ti, TI_SYSTEM))
+    let denom: u64 = tb.denom.to_u64()
+    let numer: u64 = tb.numer.to_u64()
+    p.cpu_ns = .Some(std.u64.saturating_add(
+        std.u64.saturating_mul(ticks / denom, numer),
+        (ticks % denom) * numer / denom,
+    ))
+}
+
+/// `KERN_PROCARGS2`: `argc` (`u32`), the executable path, NUL padding, then `argc`
+/// words. The environment follows, so an empty word still counts towards `argc`.
+/// This holds only for a complete record: `darwin_command` rejects a cut one.
+pub fn darwin_procargs(b: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    if b.len() < 4 { return out }
+    let argc: u64 = le_u32(b, 0).to_u64()
+    let at: u64 = 4
+    while at < b.len() && b[at] != 0 { at += 1 }
+    while at < b.len() && b[at] == 0 { at += 1 }
+    let seen: u64 = 0
+    while seen < argc && at < b.len() {
+        seen += 1
+        let s: u64 = at
+        while at < b.len() && b[at] != 0 { at += 1 }
+        if at > s { out.push(std.text.from_utf8_lossy(b[s..at])) }
+        at += 1
+    }
+    out
+}
+
+/// The command line of a `KERN_PROCARGS2` answer of `len` bytes. When the arguments and
+/// environment do not fit, the kernel succeeds and returns `argc` followed by the *end*
+/// of the data, which is mostly environment and can hold secrets. A full buffer is
+/// therefore `None`: the start of the command line is not in it.
+pub fn darwin_command(b: [u8], len: u64) -> Option<str> {
+    if len >= ARGS_CAP || len > b.len() { return .None }
+    command_from_args(darwin_procargs(b[0..len]))
+}
+
+/// The kernel calls behind the scan. A seam, so tests on any OS can run the whole scan
+/// and hand a pid to another process between two calls.
+service DarwinCalls {
+    fn list_pids(mut pids: [i32], bytes: i32) -> i32
+    /// Fills `rec` with the `kinfo_proc` of `pid`; empty when there is no such process.
+    fn kinfo(pid: i32, mut rec: std.bytes.Bytes) fails { rv.core.CollectError }
+    /// True when `ti` was filled with the `proc_taskinfo` of `pid`.
+    fn task(pid: i32, mut ti: std.bytes.Bytes) -> bool
+    /// Fills `args` and returns the length the kernel reported; 0 when it refused.
+    fn args(pid: i32, mut args: std.bytes.Bytes) -> u64
+}
+
+layer SystemDarwinCalls: DarwinCalls needs { DarwinOs } {
+    fn list_pids(mut pids: [i32], bytes: i32) -> i32 {
+        if !(std.os.target() is .MacOs) { return 0 }
+        DarwinOs.list_pids(mut pids, bytes)
+    }
+    fn kinfo(pid: i32, mut rec: std.bytes.Bytes) fails { rv.core.CollectError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let mib: [i32; 4] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+        let buf: DarwinKinfoBuf = DarwinKinfoBuf { b: [0u8; 648] }
+        let len: u64 = KINFO_SIZE
+        try { let _ = DarwinOs.sysctl_kinfo(mut mib, mut buf, mut len, 0, 0)? } catch {
+            std.os.Errno { code } => fail from_errno(code),
+        }
+        rec.clear()
+        rec.push_bytes(buf.b[0..(if len < KINFO_SIZE { len } else { KINFO_SIZE })])
+    }
+    fn task(pid: i32, mut ti: std.bytes.Bytes) -> bool {
+        if !(std.os.target() is .MacOs) { return false }
+        let slice: [u8] = ti.slice_mut(0, TASKINFO_SIZE)
+        DarwinOs.proc_pidinfo(pid, PROC_PIDTASKINFO, 0, mut slice) == TASKINFO_SIZE.to_i32()
+    }
+    fn args(pid: i32, mut args: std.bytes.Bytes) -> u64 {
+        if !(std.os.target() is .MacOs) { return 0 }
+        let mib: [i32; 3] = [CTL_KERN, KERN_PROCARGS2, pid]
+        let buf: DarwinArgsBuf = DarwinArgsBuf { b: [0u8; 16384] }
+        let len: u64 = ARGS_CAP
+        let ok: bool = try { let _ = DarwinOs.sysctl_args(mut mib, mut buf, mut len, 0, 0)?; true } catch {
+            std.os.Errno { .. } => false,
+        }
+        if !ok { return 0 }
+        args.clear()
+        args.push_bytes(buf.b[0..(if len < ARGS_CAP { len } else { ARGS_CAP })])
+        len
+    }
+}
+
+/// `pid`'s row before the per-task details. `.Gone` only when the kernel has no record.
+fn darwin_row(pid: i32, users: Map<u64, str>, mut rec: std.bytes.Bytes) -> rv.core.Process needs { DarwinCalls } fails { rv.core.CollectError } {
+    DarwinCalls.kinfo(pid, mut rec)?
+    if rec.len() == 0 { fail .Gone }
+    let .Some(p) = darwin_kinfo(rec.view_of(), users) else { fail .Malformed }
+    if p.id.pid != pid.to_u32() { fail .Malformed }
+    move p
+}
+
+fn darwin_list_pids() -> Vec<i32> needs { DarwinCalls } fails { rv.core.CollectError } {
+    let cap: u64 = PID_INIT_CAP
+    let pids: Vec<i32> = Vec.with_capacity(cap)
+    for attempt in 0..PID_MAX_TRIES {
+        if cap > std.i32.MAX.to_u64() / PID_BYTES { fail .Os { code: std.os.ENOMEM.to_i64() } }
+        if pids.len() < cap {
+            pids.reserve(cap - pids.len())
+            while pids.len() < cap { pids.push(0) }
+        }
+        let n: i32 = DarwinCalls.list_pids(mut pids, (cap * PID_BYTES).to_i32())
+        // libproc turns a kernel failure into 0, and this process is always listed.
+        if n <= 0 { fail .Malformed }
+        let got: u64 = n.to_u64()
+        let count: u64 = if got < cap { got } else { cap }
+        if got < cap || cap >= PID_MAX_CAP || attempt + 1 >= PID_MAX_TRIES {
+            pids.truncate(count)
+            return pids
+        }
+        cap = if cap > PID_MAX_CAP / 2 { PID_MAX_CAP } else { cap * 2 }
+    }
+    pids
+}
+
+priv fn passwd_names() -> Map<u64, str> needs { std.sys.Fs } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+    buf.clear()
+    let ok: bool = try { std.sys.Fs.read_into("/etc/passwd", mut buf)?; true } catch { std.sys.IoError { .. } => false }
+    if !ok { return Map.new() }
+    parse_passwd(buf.view_of())
+}
+
+/// One reading. A process another user owns stays in the list; CPU, memory,
+/// threads and the command stay `None` when the kernel refuses them.
+pub fn read_darwin() -> rv.core.ProcessReading needs { std.sys.Fs, DarwinOs } fails { rv.core.CollectError } {
+    if !(std.os.target() is .MacOs) { fail .Unsupported }
+    let tb: DarwinTimebase = DarwinTimebase { numer: 0, denom: 0 }
+    let _ = DarwinOs.mach_timebase(mut tb)
+    let users: Map<u64, str> = passwd_names()
+    provide { SystemDarwinCalls } { darwin_scan(users, tb)? }
+}
+
+fn darwin_scan(users: Map<u64, str>, tb: DarwinTimebase) -> rv.core.ProcessReading needs { DarwinCalls } fails { rv.core.CollectError } {
+    let taken_ns: u64 = std.perf.now_ns()
+    let pids: Vec<i32> = darwin_list_pids()?
+    let procs: Vec<rv.core.Process> = Vec.with_capacity(pids.len())
+    let ti: std.bytes.Bytes = std.bytes.Bytes.zeroed(TASKINFO_SIZE)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ARGS_CAP)
+    // Why a listed pid could not be read, for the case where none could.
+    let why: rv.core.CollectError = .Malformed
+    for pid in pids {
+        let p: rv.core.Process = try { darwin_row(pid, users, mut buf)? } catch {
+            e => {
+                if !(e is .Gone) { why = e }
+                continue
+            }
+        }
+        if DarwinCalls.task(pid, mut ti) {
+            darwin_apply_task(mut p, ti.view_of(), tb)
+        } else if p.state is .Running {
+            p.state = .Unknown
+        }
+        let len: u64 = DarwinCalls.args(pid, mut buf)
+        if len > 0 { p.command = darwin_command(buf.view_of(), len) }
+        // Three separate calls by pid: if the pid changed hands between them, the
+        // counters or command belong to another process.
+        let still: bool = try { darwin_row(pid, users, mut buf)?.id == p.id } catch {
+            e => {
+                if !(e is .Gone) { why = e }
+                false
+            }
+        }
+        if still { procs.push(move p) }
+    }
+    if procs.len() == 0 { fail why }
+    rv.core.ProcessReading { taken_ns, processes: procs }
+}
+
+/// Everything `terminate` checks before `kill`; the start time is the last read.
+fn darwin_confirm(id: rv.core.ProcessId) -> () needs { DarwinCalls } fails { rv.core.CollectError } {
+    if termination_refusal(id.pid, std.os.current_pid()) is .Some(e) { fail e }
+    if id.pid > std.i32.MAX.to_u32() { fail .Gone }
+    let users: Map<u64, str> = Map.new()
+    let rec: std.bytes.Bytes = std.bytes.Bytes.with_capacity(KINFO_SIZE)
+    if darwin_row(id.pid.to_i32(), users, mut rec)?.id != id { fail .Gone }
+}
+
+/// SIGTERM after the start time matches. macOS has no public call that signals a
+/// process rather than a pid, so a pid reused since that check would get the signal.
+pub fn terminate_darwin(id: rv.core.ProcessId) -> () needs { DarwinOs } fails { rv.core.CollectError } {
+    if !(std.os.target() is .MacOs) { fail .Unsupported }
+    provide { SystemDarwinCalls } { darwin_confirm(id)? }
+    try { let _ = DarwinOs.kill(id.pid.to_i32(), DARWIN_SIGTERM)? } catch {
+        std.os.Errno { code } => fail from_errno(code),
+    }
+}

@@ -1,0 +1,595 @@
+// Process-table decoders adapted from Anomaly's `apps/bpm` at tag v0.0.28.
+// Copyright (c) 2026 Anomaly, MIT License. See THIRD_PARTY.md.
+///
+/// Windows x64 process table. `NtQuerySystemInformation(SystemProcessInformation)`
+/// is the list. Account names and command lines are a second pass through
+/// `OpenProcess`; a process that has already exited is dropped, and one we may
+/// not open keeps the snapshot fields with `None` for the rest.
+/// `TerminateProcess` re-reads the creation time on the same handle.
+namespace rv.processes
+
+pub shareable extern service WindowsOs {
+    @target(os: "windows")
+    priv fn get_last_error() -> u32 = "GetLastError";
+    @target(os: "windows")
+    priv fn close_handle(handle: u64) -> i32 = "CloseHandle";
+    @target(os: "windows")
+    priv fn open_process(access: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess";
+    @target(os: "windows")
+    priv fn terminate_process(handle: u64, exit_code: u32) -> i32 = "TerminateProcess";
+    @target(os: "windows")
+    priv fn get_process_times(
+        handle: u64,
+        mut creation: WinFileTime,
+        mut exit_time: WinFileTime,
+        mut kernel_time: WinFileTime,
+        mut user_time: WinFileTime,
+    ) -> i32 = "GetProcessTimes";
+    @target(os: "windows")
+    priv fn get_exit_code(handle: u64, mut code: u32) -> i32 = "GetExitCodeProcess";
+    @target(os: "windows")
+    priv fn get_process_heap() -> u64 = "GetProcessHeap";
+    @target(os: "windows")
+    priv fn heap_alloc(heap: u64, flags: u32, bytes: std.ffi.CSize) -> u64 = "HeapAlloc";
+    @target(os: "windows")
+    priv fn heap_free(heap: u64, flags: u32, mem: u64) -> i32 = "HeapFree";
+    @target(os: "windows")
+    priv fn memcpy_out(@ptr mut dst: [u8], src: u64, n: std.ffi.CSize) -> u64 = "memcpy";
+    @target(os: "windows")
+    priv fn nt_query_system_information(class: u32, buf: u64, buf_len: u32, mut ret_len: u32) -> u32 = "NtQuerySystemInformation";
+    @target(os: "windows")
+    priv fn nt_query_information_process(handle: u64, class: u32, buf: u64, buf_len: u32, mut ret_len: u32) -> u32 = "NtQueryInformationProcess";
+    @target(os: "windows")
+    priv fn open_process_token(process: u64, access: u32, mut token: u64) -> i32 = "OpenProcessToken";
+    @target(os: "windows")
+    priv fn get_token_information(token: u64, class: u32, buf: u64, buf_len: u32, mut ret_len: u32) -> i32 = "GetTokenInformation";
+    @target(os: "windows")
+    priv fn lookup_account_sid_w(
+        system_name: u64,
+        sid: u64,
+        @ptr mut name: [u16],
+        mut name_len: u32,
+        @ptr mut domain: [u16],
+        mut domain_len: u32,
+        mut sid_use: u32,
+    ) -> i32 = "LookupAccountSidW";
+}
+
+/// `sizeof(SYSTEM_PROCESS_INFORMATION)` on 64-bit Windows, and the fields we read.
+pub const WIN_SPI_SIZE: u64 = 256
+priv const WIN_SPI_NEXT: u64 = 0
+priv const WIN_SPI_THREADS: u64 = 4
+priv const WIN_SPI_CREATE: u64 = 32
+priv const WIN_SPI_USER: u64 = 40
+priv const WIN_SPI_KERNEL: u64 = 48
+priv const WIN_SPI_IMAGE: u64 = 56
+priv const WIN_SPI_PID: u64 = 80
+priv const WIN_SPI_PPID: u64 = 88
+priv const WIN_SPI_WS: u64 = 144
+
+pub const WIN_USTR_SIZE: u64 = 16
+priv const WIN_USTR_BUF: u64 = 8
+
+pub const WIN_STI_SIZE: u64 = 80
+priv const WIN_STI_STATE: u64 = 68
+priv const WIN_STI_REASON: u64 = 72
+
+priv const WIN_THREAD_READY: u32 = 1
+priv const WIN_THREAD_RUNNING: u32 = 2
+priv const WIN_THREAD_STANDBY: u32 = 3
+priv const WIN_THREAD_TERMINATED: u32 = 4
+priv const WIN_THREAD_WAITING: u32 = 5
+priv const WIN_THREAD_DEFERRED: u32 = 7
+priv const WIN_WAIT_SUSPENDED: u32 = 5
+
+priv const WIN_STODI: u32 = 3
+priv const WIN_STODI_SIZE: u64 = 48
+priv const WIN_PROCESS_INFO: u32 = 5
+priv const WIN_CMDLINE_INFO: u32 = 60
+priv const WIN_STATUS_MISMATCH: u32 = 0xC000_0004
+priv const WIN_STATUS_TOO_SMALL: u32 = 0xC000_0023
+priv const WIN_STATUS_DENIED: u32 = 0xC000_0022
+
+priv const WIN_SPI_INIT: u64 = 1_048_576
+priv const WIN_SPI_MAX: u64 = 134_217_728
+priv const WIN_SPI_SLACK: u64 = 65_536
+priv const WIN_SPI_TRIES: u64 = 12
+priv const WIN_CMD_BYTES: u64 = 65_600
+priv const WIN_TOKEN_BYTES: u64 = 512
+priv const WIN_TOKEN_HDR: u64 = 16
+priv const WIN_SID_MIN: u64 = 8
+priv const WIN_SID_MAX_SUBS: u64 = 15
+
+priv const WIN_QUERY: u32 = 0x1000
+priv const WIN_TERMINATE: u32 = 0x0001
+/// `STILL_ACTIVE`: the exit code of a process that has not exited.
+priv const WIN_STILL_ACTIVE: u32 = 259
+priv const WIN_TOKEN_QUERY: u32 = 0x0008
+priv const WIN_TOKEN_USER: u32 = 1
+priv const WIN_HEAP_ZERO: u32 = 0x0000_0008
+priv const WIN_ERROR_DENIED: u32 = 5
+priv const WIN_ERROR_INVALID: u32 = 87
+priv const WIN_ERROR_SMALL: u32 = 122
+priv const WIN_IDLE_PID: u32 = 0
+priv const WIN_SYSTEM_PID: u32 = 4
+priv const WIN_LOCAL_SYSTEM: u32 = 18
+priv const WIN_LOCAL_SERVICE: u32 = 19
+priv const WIN_NETWORK_SERVICE: u32 = 20
+priv const WIN_NT_AUTHORITY: u64 = 5
+
+@derive(Copy)
+@repr(C)
+priv struct WinFileTime { low: u32, high: u32 }
+
+/// Windows pids are multiples of 4, and `OpenProcess` ignores the low two bits:
+/// pid 5 opens process 4, and our own pid plus 1 opens us. Such a number names no
+/// process, so it must not reach `OpenProcess` past the refusal of 4 and ourselves.
+pub fn windows_pid_exact(pid: u32) -> bool { (pid & 3) == 0 }
+
+fn nt_ok(status: u32) -> bool { (status & 0x8000_0000) == 0 }
+
+fn filetime_ticks(t: WinFileTime) -> u64 {
+    t.low.to_u64() | (t.high.to_u64() << 32)
+}
+
+/// UTF-16LE, stopping at the first NUL. Unpaired surrogates become U+FFFD.
+/// A trailing odd byte is ignored. This does not trap.
+pub fn windows_utf16le_lossy(b: [u8]) -> str {
+    let count: u64 = b.len() / 2
+    let units: Vec<u16> = Vec.with_capacity(count)
+    for i in 0..count {
+        let u: u16 = le_u16(b, i * 2)
+        if u == 0 { break }
+        units.push(u)
+    }
+    std.utf16.utf16_to_utf8_lossy(units.view_of())
+}
+
+fn rel_span(ptr: u64, byte_len: u64, base: u64, total: u64) -> Option<u64> {
+    if ptr == 0 || ptr < base || total > std.u64.MAX - base { return .None }
+    let rel: u64 = ptr - base
+    if rel > total || byte_len > total - rel { return .None }
+    .Some(rel)
+}
+
+/// A 64-bit `UNICODE_STRING` whose buffer lies inside the snapshot that started
+/// at `base`. An empty length is `Some("")`. A wild pointer is `None`.
+pub fn windows_unicode_string(buf: [u8], hdr: u64, base: u64) -> Option<str> {
+    if hdr > buf.len() || buf.len() - hdr < WIN_USTR_SIZE { return .None }
+    let byte_len: u64 = le_u16(buf, hdr).to_u64()
+    if byte_len == 0 { return .Some("") }
+    if (byte_len & 1) != 0 { return .None }
+    let ptr: u64 = le_u64(buf, hdr + WIN_USTR_BUF)
+    let rel: u64 = rel_span(ptr, byte_len, base, buf.len())?
+    .Some(windows_utf16le_lossy(buf[rel..rel + byte_len]))
+}
+
+/// Scheduling state from the thread records that follow a process entry.
+/// Pid 0 is the idle process: its threads are not "running" in the contract's
+/// sense (`ProcessState` has no Idle). Zero visible threads stay Unknown;
+/// Windows reports that for some protected processes that are still alive.
+pub fn windows_thread_state(pid: u32, threads: u32, thread_bytes: [u8]) -> rv.core.ProcessState {
+    if pid == WIN_IDLE_PID { return .Sleeping }
+    if threads == 0 { return .Unknown }
+    let avail: u64 = thread_bytes.len() / WIN_STI_SIZE
+    let want: u64 = threads.to_u64()
+    let scan: u64 = if want < avail { want } else { avail }
+    if scan == 0 { return .Unknown }
+    let all_suspended: bool = scan == want
+    let all_terminated: bool = scan == want
+    for i in 0..scan {
+        let off: u64 = i * WIN_STI_SIZE
+        let st: u32 = le_u32(thread_bytes, off + WIN_STI_STATE)
+        let reason: u32 = le_u32(thread_bytes, off + WIN_STI_REASON)
+        if st == WIN_THREAD_READY || st == WIN_THREAD_RUNNING || st == WIN_THREAD_STANDBY || st == WIN_THREAD_DEFERRED {
+            return .Running
+        }
+        if !(st == WIN_THREAD_WAITING && reason == WIN_WAIT_SUSPENDED) { all_suspended = false }
+        if st != WIN_THREAD_TERMINATED { all_terminated = false }
+    }
+    if all_suspended { .Stopped } else if all_terminated { .Zombie } else { .Sleeping }
+}
+
+fn image_name(buf: [u8], off: u64, base: u64, pid: u32) -> str {
+    let raw: str = windows_unicode_string(buf, off + WIN_SPI_IMAGE, base) ?? ""
+    if !std.text.is_empty(raw) { return raw }
+    if pid == WIN_IDLE_PID { "System Idle Process" }
+    else if pid == WIN_SYSTEM_PID { "System" }
+    else { "" }
+}
+
+/// Decodes a `SystemProcessInformation` buffer that was filled at `base`.
+/// Pid 0's kernel time is system idle time, not process CPU, so `cpu_ns` is
+/// `None`. A short or backwards `NextEntryOffset` ends the walk.
+pub fn windows_processes(buf: [u8], base: u64, boot_us: i64) -> Vec<rv.core.Process> {
+    let out: Vec<rv.core.Process> = []
+    let off: u64 = 0
+    let seen: u64 = 0
+    while off < buf.len() && buf.len() - off >= WIN_SPI_SIZE && seen < 100_000 {
+        seen += 1
+        let next: u64 = le_u32(buf, off + WIN_SPI_NEXT).to_u64()
+        let entry_end: u64 = if next == 0 {
+            buf.len()
+        } else if next >= WIN_SPI_SIZE && next <= buf.len() - off {
+            off + next
+        } else {
+            break
+        }
+        let raw_pid: u64 = le_u64(buf, off + WIN_SPI_PID)
+        if raw_pid <= std.u32.MAX.to_u64() {
+            let pid: u32 = raw_pid.to_u32()
+            let raw_ppid: u64 = le_u64(buf, off + WIN_SPI_PPID)
+            let parent: u32 = if raw_ppid <= std.u32.MAX.to_u64() { raw_ppid.to_u32() } else { 0 }
+            let threads: u32 = le_u32(buf, off + WIN_SPI_THREADS)
+            let create: u64 = le_u64(buf, off + WIN_SPI_CREATE)
+            let user_ticks: u64 = le_u64(buf, off + WIN_SPI_USER)
+            let kernel_ticks: u64 = le_u64(buf, off + WIN_SPI_KERNEL)
+            let ws: u64 = le_u64(buf, off + WIN_SPI_WS)
+            let cpu: Option<u64> = if pid == WIN_IDLE_PID {
+                .None
+            } else {
+                .Some(std.u64.saturating_mul(std.u64.saturating_add(user_ticks, kernel_ticks), 100))
+            }
+            let memory: Option<u64> = if pid == WIN_IDLE_PID { .None } else { .Some(ws) }
+            let state: rv.core.ProcessState = windows_thread_state(pid, threads, buf[off + WIN_SPI_SIZE..entry_end])
+            out.push(process_row(
+                pid,
+                start_us_from_filetime(create, boot_us),
+                parent,
+                image_name(buf, off, base, pid),
+                .None,
+                .None,
+                state,
+                .Some(threads),
+                cpu,
+                memory,
+            ))
+        }
+        if next == 0 { break }
+        off = entry_end
+    }
+    out
+}
+
+fn sid_ok(sid: [u8]) -> bool {
+    if sid.len() < WIN_SID_MIN || sid[0] != 1 { return false }
+    let subs: u64 = sid[1].to_u64()
+    subs <= WIN_SID_MAX_SUBS && sid.len() >= WIN_SID_MIN + subs * 4
+}
+
+fn sid_authority(sid: [u8]) -> u64 {
+    let auth: u64 = 0
+    for i in 2..8u64 { auth = (auth << 8) | sid[i].to_u64() }
+    auth
+}
+
+/// `S-1-5-18`, `S-1-5-19` and `S-1-5-20`. Anything else is looked up or left unnamed.
+pub fn windows_well_known_sid_name(sid: [u8]) -> Option<str> {
+    if !sid_ok(sid) || sid[1] != 1 || sid_authority(sid) != WIN_NT_AUTHORITY { return .None }
+    let rid: u32 = le_u32(sid, WIN_SID_MIN)
+    if rid == WIN_LOCAL_SYSTEM { .Some("SYSTEM") }
+    else if rid == WIN_LOCAL_SERVICE { .Some("LOCAL SERVICE") }
+    else if rid == WIN_NETWORK_SERVICE { .Some("NETWORK SERVICE") }
+    else { .None }
+}
+
+/// Canonical `S-1-...` text. Empty when `sid` is not a SID. This is the cache key.
+pub fn windows_sid_key(sid: [u8]) -> str {
+    if !sid_ok(sid) { return "" }
+    let auth: u64 = sid_authority(sid)
+    let out: str = "S-1-"
+    if auth >= 0x1_0000_0000 {
+        std.text.push(mut out, "0x")
+        std.text.push_hex_u64(mut out, auth, 1)
+    } else {
+        std.text.push_u64(mut out, auth)
+    }
+    let subs: u64 = sid[1].to_u64()
+    for i in 0..subs {
+        std.text.push(mut out, "-")
+        std.text.push_u64(mut out, le_u32(sid, WIN_SID_MIN + i * 4).to_u64())
+    }
+    out
+}
+
+fn token_sid_span(buf: [u8], base: u64) -> Option<(u64, u64)> {
+    if buf.len() < WIN_TOKEN_HDR + WIN_SID_MIN { return .None }
+    let sid_ptr: u64 = le_u64(buf, 0)
+    let rel: u64 = rel_span(sid_ptr, WIN_SID_MIN, base, buf.len())?
+    if rel < WIN_TOKEN_HDR { return .None }
+    let rev: u8 = buf[rel]
+    let subs: u64 = buf[rel + 1].to_u64()
+    if rev != 1 || subs > WIN_SID_MAX_SUBS { return .None }
+    let sid_len: u64 = WIN_SID_MIN + subs * 4
+    if sid_len > buf.len() - rel { return .None }
+    .Some((rel, sid_len))
+}
+
+// Live queries. Every function that calls `WindowsOs` bails out on other OSes
+// so those symbols are not reachable in a Linux or macOS lowering.
+
+fn win_only() -> bool { std.os.target() is .Windows }
+
+fn copy_raw(src: u64, len: u64, mut dst: std.bytes.Bytes) -> bool needs { WindowsOs } {
+    if !win_only() || len == 0 || src == 0 { return false }
+    if std.bytes.Bytes.len(dst) < len { return false }
+    let sl: [u8] = dst.slice_mut(0, len)
+    let _ = WindowsOs.memcpy_out(mut sl, src, std.ffi.CSize.from_u64(len))
+    true
+}
+
+priv enum Snap {
+    Done { bytes: std.bytes.Bytes, base: u64 }
+    Grow { hint: u64 }
+}
+
+fn snapshot_once(heap: u64, cap: u64) -> Snap needs { WindowsOs } fails { rv.core.CollectError } {
+    if !win_only() { fail .Unsupported }
+    let raw: u64 = WindowsOs.heap_alloc(heap, WIN_HEAP_ZERO, std.ffi.CSize.from_u64(cap))
+    if raw == 0 { fail .Os { code: WindowsOs.get_last_error().to_i64() } }
+    defer { let _ = WindowsOs.heap_free(heap, 0, raw) }
+    let ret_len: u32 = 0
+    let status: u32 = WindowsOs.nt_query_system_information(WIN_PROCESS_INFO, raw, cap.to_u32(), mut ret_len)
+    if status == WIN_STATUS_MISMATCH || status == WIN_STATUS_TOO_SMALL {
+        return .Grow { hint: ret_len.to_u64() }
+    }
+    if status == WIN_STATUS_DENIED { fail .Denied }
+    if !nt_ok(status) { fail .Os { code: status.to_i64() } }
+    if ret_len == 0 || ret_len.to_u64() > cap { fail .Malformed }
+    let used: u64 = ret_len.to_u64()
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.zeroed(used)
+    if !copy_raw(raw, used, mut bytes) { fail .Malformed }
+    .Done { bytes, base: raw }
+}
+
+fn snapshot(heap: u64) -> (std.bytes.Bytes, u64) needs { WindowsOs } fails { rv.core.CollectError } {
+    if !win_only() { fail .Unsupported }
+    let cap: u64 = WIN_SPI_INIT
+    for _ in 0..WIN_SPI_TRIES {
+        match snapshot_once(heap, cap)? {
+            .Done { bytes, base } => return (bytes, base),
+            .Grow { hint } => {
+                if cap >= WIN_SPI_MAX { fail .Os { code: 8 } }
+                let doubled: u64 = std.u64.saturating_mul(cap, 2)
+                let wanted: u64 = std.u64.saturating_add(hint, WIN_SPI_SLACK)
+                let next: u64 = if wanted > doubled { wanted } else { doubled }
+                cap = if next > WIN_SPI_MAX { WIN_SPI_MAX } else { next }
+            },
+        }
+    }
+    fail .Os { code: 8 }
+}
+
+/// Boot time in `start_us`, from `SystemTimeOfDayInformation.BootTime`.
+/// Zero when the kernel does not answer; both the list and terminate use this.
+fn boot_us(heap: u64) -> i64 needs { WindowsOs } {
+    if !win_only() { return 0 }
+    let raw: u64 = WindowsOs.heap_alloc(heap, WIN_HEAP_ZERO, std.ffi.CSize.from_u64(WIN_STODI_SIZE))
+    if raw == 0 { return 0 }
+    defer { let _ = WindowsOs.heap_free(heap, 0, raw) }
+    let ret_len: u32 = 0
+    let status: u32 = WindowsOs.nt_query_system_information(WIN_STODI, raw, WIN_STODI_SIZE.to_u32(), mut ret_len)
+    if !nt_ok(status) { return 0 }
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.zeroed(8)
+    if !copy_raw(raw, 8, mut bytes) { return 0 }
+    let ticks: u64 = le_u64(bytes.view_of(), 0)
+    if ticks == 0 { 0 } else { start_us_from_filetime(ticks, 0) }
+}
+
+fn query_command(handle: u64, cmd_raw: u64) -> Option<str> needs { WindowsOs } {
+    if !win_only() || cmd_raw == 0 { return .None }
+    let ret_len: u32 = 0
+    let status: u32 = WindowsOs.nt_query_information_process(handle, WIN_CMDLINE_INFO, cmd_raw, WIN_CMD_BYTES.to_u32(), mut ret_len)
+    if !nt_ok(status) { return .None }
+    let used: u64 = ret_len.to_u64()
+    if used < WIN_USTR_SIZE || used > WIN_CMD_BYTES { return .None }
+    let hdr: std.bytes.Bytes = std.bytes.Bytes.zeroed(WIN_USTR_SIZE)
+    if !copy_raw(cmd_raw, WIN_USTR_SIZE, mut hdr) { return .None }
+    let hv: [u8] = hdr.view_of()
+    let byte_len: u64 = le_u16(hv, 0).to_u64()
+    if byte_len == 0 || (byte_len & 1) != 0 { return .None }
+    let ptr: u64 = le_u64(hv, WIN_USTR_BUF)
+    let rel: u64 = rel_span(ptr, byte_len, cmd_raw, used)?
+    let text: std.bytes.Bytes = std.bytes.Bytes.zeroed(byte_len)
+    if !copy_raw(cmd_raw + rel, byte_len, mut text) { return .None }
+    clean_optional(windows_utf16le_lossy(text.view_of()))
+}
+
+fn fill_u16(mut buf: Vec<u16>, n: u64) {
+    if buf.len() < n {
+        buf.reserve(n - buf.len())
+        while buf.len() < n { buf.push(0) }
+    }
+}
+
+fn lookup_sid_name(sid_ptr: u64, mut name_buf: Vec<u16>, mut dom_buf: Vec<u16>) -> Option<str> needs { WindowsOs } {
+    if !win_only() || sid_ptr == 0 { return .None }
+    fill_u16(mut name_buf, 256)
+    fill_u16(mut dom_buf, 256)
+    let name_len: u32 = name_buf.len().to_u32()
+    let dom_len: u32 = dom_buf.len().to_u32()
+    let sid_use: u32 = 0
+    let name_view: [u16] = name_buf.slice_mut(0, name_buf.len())
+    let dom_view: [u16] = dom_buf.slice_mut(0, dom_buf.len())
+    if WindowsOs.lookup_account_sid_w(0, sid_ptr, mut name_view, mut name_len, mut dom_view, mut dom_len, mut sid_use) == 0 {
+        if WindowsOs.get_last_error() != WIN_ERROR_SMALL { return .None }
+        let want_name: u64 = name_len.to_u64()
+        let want_dom: u64 = dom_len.to_u64()
+        if want_name == 0 || want_name > 4096 || want_dom > 4096 { return .None }
+        fill_u16(mut name_buf, want_name)
+        fill_u16(mut dom_buf, if want_dom == 0 { 1 } else { want_dom })
+        name_len = name_buf.len().to_u32()
+        dom_len = dom_buf.len().to_u32()
+        let name_view2: [u16] = name_buf.slice_mut(0, name_buf.len())
+        let dom_view2: [u16] = dom_buf.slice_mut(0, dom_buf.len())
+        if WindowsOs.lookup_account_sid_w(0, sid_ptr, mut name_view2, mut name_len, mut dom_view2, mut dom_len, mut sid_use) == 0 {
+            return .None
+        }
+    }
+    let n: u64 = if name_len.to_u64() < name_buf.len() { name_len.to_u64() } else { name_buf.len() }
+    if n == 0 { return .None }
+    clean_optional(std.utf16.utf16_to_utf8_lossy(name_buf.view_of()[0..n]))
+}
+
+fn account_name(
+    handle: u64,
+    tok_raw: u64,
+    mut tok_buf: std.bytes.Bytes,
+    mut name_buf: Vec<u16>,
+    mut dom_buf: Vec<u16>,
+    mut cache: Map<str, str>,
+) -> Option<str> needs { WindowsOs } {
+    if !win_only() || tok_raw == 0 { return .None }
+    let token: u64 = 0
+    if WindowsOs.open_process_token(handle, WIN_TOKEN_QUERY, mut token) == 0 || token == 0 { return .None }
+    let got: u32 = 0
+    let ok: i32 = WindowsOs.get_token_information(token, WIN_TOKEN_USER, tok_raw, WIN_TOKEN_BYTES.to_u32(), mut got)
+    let _ = WindowsOs.close_handle(token)
+    let used: u64 = got.to_u64()
+    if ok == 0 || used < WIN_TOKEN_HDR + WIN_SID_MIN || used > WIN_TOKEN_BYTES { return .None }
+    if !copy_raw(tok_raw, used, mut tok_buf) { return .None }
+    let view: [u8] = tok_buf.view_of()[0..used]
+    let (rel, sid_len) = token_sid_span(view, tok_raw)?
+    let sid: [u8] = view[rel..rel + sid_len]
+    if windows_well_known_sid_name(sid) is .Some(known) { return .Some(known) }
+    let key: str = windows_sid_key(sid)
+    if std.text.is_empty(key) { return .None }
+    if cache.get_cloned(key) is .Some(hit) { return .Some(hit) }
+    let resolved: str = lookup_sid_name(tok_raw + rel, mut name_buf, mut dom_buf) ?? key.clone()
+    let stored: str = resolved.clone()
+    cache.insert(key, stored)
+    clean_optional(resolved)
+}
+
+/// Rebuilds a row so enrich can return an owned process without writing through
+/// the borrowed snapshot entry. Cleanup runs again and is idempotent.
+fn copy_row(row: rv.core.Process) -> rv.core.Process {
+    process_row(
+        row.id.pid,
+        row.id.start_us,
+        row.parent,
+        row.name,
+        row.command,
+        row.user,
+        row.state,
+        row.threads,
+        row.cpu_ns,
+        row.memory,
+    )
+}
+
+/// True once the process behind `handle` has exited. Its pid and creation time stay
+/// readable for as long as anyone holds a handle to it.
+fn has_exited(handle: u64) -> bool needs { WindowsOs } {
+    if !win_only() { return false }
+    let code: u32 = 0
+    WindowsOs.get_exit_code(handle, mut code) != 0 && code != WIN_STILL_ACTIVE
+}
+
+/// `None` means the process ended after the snapshot and the row should be dropped,
+/// including when its pid now belongs to another process: that one's command and
+/// user must not land on this row. `Some` is the row to keep; command and user stay
+/// `None` when this user may not inspect it.
+fn enrich(
+    row: rv.core.Process,
+    boot: i64,
+    cmd_raw: u64,
+    tok_raw: u64,
+    mut tok_buf: std.bytes.Bytes,
+    mut name_buf: Vec<u16>,
+    mut dom_buf: Vec<u16>,
+    mut cache: Map<str, str>,
+) -> Option<rv.core.Process> needs { WindowsOs } {
+    if !win_only() { return .Some(copy_row(row)) }
+    let pid: u32 = row.id.pid
+    if pid == WIN_IDLE_PID || pid == WIN_SYSTEM_PID { return .Some(copy_row(row)) }
+    let handle: u64 = WindowsOs.open_process(WIN_QUERY, 0, pid)
+    if handle == 0 {
+        let err: u32 = WindowsOs.get_last_error()
+        if err == WIN_ERROR_INVALID { return .None }
+        return .Some(copy_row(row))
+    }
+    defer { let _ = WindowsOs.close_handle(handle) }
+    let .Some(actual) = start_us_of_handle(handle, boot) else { return .Some(copy_row(row)) }
+    if actual != row.id.start_us || has_exited(handle) { return .None }
+    .Some(process_row(
+        row.id.pid,
+        row.id.start_us,
+        row.parent,
+        row.name,
+        query_command(handle, cmd_raw),
+        account_name(handle, tok_raw, mut tok_buf, mut name_buf, mut dom_buf, mut cache),
+        row.state,
+        row.threads,
+        row.cpu_ns,
+        row.memory,
+    ))
+}
+
+pub fn read_windows() -> rv.core.ProcessReading needs { WindowsOs } fails { rv.core.CollectError } {
+    if !win_only() { fail .Unsupported }
+    let taken_ns: u64 = std.perf.now_ns()
+    let heap: u64 = WindowsOs.get_process_heap()
+    if heap == 0 { fail .Os { code: WindowsOs.get_last_error().to_i64() } }
+    let boot: i64 = boot_us(heap)
+    let (bytes, base) = snapshot(heap)?
+    let raw: Vec<rv.core.Process> = windows_processes(bytes.view_of(), base, boot)
+    let cmd_raw: u64 = WindowsOs.heap_alloc(heap, WIN_HEAP_ZERO, std.ffi.CSize.from_u64(WIN_CMD_BYTES))
+    defer { if cmd_raw != 0 { let _ = WindowsOs.heap_free(heap, 0, cmd_raw) } }
+    let tok_raw: u64 = WindowsOs.heap_alloc(heap, WIN_HEAP_ZERO, std.ffi.CSize.from_u64(WIN_TOKEN_BYTES))
+    defer { if tok_raw != 0 { let _ = WindowsOs.heap_free(heap, 0, tok_raw) } }
+    let tok_buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(WIN_TOKEN_BYTES)
+    let name_buf: Vec<u16> = []
+    let dom_buf: Vec<u16> = []
+    let cache: Map<str, str> = Map.new()
+    // Windows always lists at least itself; no rows means the layout was not understood.
+    if raw.len() == 0 { fail .Malformed }
+    let procs: Vec<rv.core.Process> = Vec.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        if enrich(raw[i], boot, cmd_raw, tok_raw, mut tok_buf, mut name_buf, mut dom_buf, mut cache) is .Some(row) {
+            procs.push(row)
+        }
+    }
+    rv.core.ProcessReading { taken_ns, processes: procs }
+}
+
+/// Creation time of `handle`, in `start_us`, using the same boot fallback as the list.
+fn start_us_of_handle(handle: u64, boot: i64) -> Option<i64> needs { WindowsOs } {
+    if !win_only() { return .None }
+    let creation: WinFileTime = WinFileTime { low: 0, high: 0 }
+    let exit_time: WinFileTime = WinFileTime { low: 0, high: 0 }
+    let kernel_time: WinFileTime = WinFileTime { low: 0, high: 0 }
+    let user_time: WinFileTime = WinFileTime { low: 0, high: 0 }
+    if WindowsOs.get_process_times(handle, mut creation, mut exit_time, mut kernel_time, mut user_time) == 0 {
+        return .None
+    }
+    .Some(start_us_from_filetime(filetime_ticks(creation), boot))
+}
+
+/// `TerminateProcess` on the handle whose creation time was just checked.
+/// The refusal of pid 0, 1, 4 and our own pid happens before `OpenProcess`.
+pub fn terminate_windows(id: rv.core.ProcessId) -> () needs { WindowsOs } fails { rv.core.CollectError } {
+    if !win_only() { fail .Unsupported }
+    if termination_refusal(id.pid, std.os.current_pid()) is .Some(e) { fail e }
+    if !windows_pid_exact(id.pid) { fail .Gone }
+    let handle: u64 = WindowsOs.open_process(WIN_QUERY | WIN_TERMINATE, 0, id.pid)
+    if handle == 0 {
+        let err: u32 = WindowsOs.get_last_error()
+        if err == WIN_ERROR_DENIED { fail .Denied }
+        if err == WIN_ERROR_INVALID { fail .Gone }
+        fail .Os { code: err.to_i64() }
+    }
+    defer { let _ = WindowsOs.close_handle(handle) }
+    let heap: u64 = WindowsOs.get_process_heap()
+    let boot: i64 = if heap == 0 { 0 } else { boot_us(heap) }
+    let .Some(actual) = start_us_of_handle(handle, boot) else { fail .Os { code: WindowsOs.get_last_error().to_i64() } }
+    // An exited process that someone still holds open answers `TerminateProcess`
+    // with "access denied", which would read as a permission problem.
+    if actual != id.start_us || has_exited(handle) { fail .Gone }
+    if WindowsOs.terminate_process(handle, 1) == 0 {
+        let err: u32 = WindowsOs.get_last_error()
+        if has_exited(handle) { fail .Gone }
+        if err == WIN_ERROR_DENIED { fail .Denied }
+        fail .Os { code: err.to_i64() }
+    }
+}
