@@ -1,0 +1,249 @@
+/// Windows CPU times from `NtQuerySystemInformation(SystemProcessorPerformanceInformation)`
+/// (information class 8). Each logical processor is one 48-byte record:
+/// idle, kernel, user, dpc and interrupt times as 100 ns counts, then the interrupt count.
+/// Kernel time already includes idle time, so busy is `kernel + user - idle` and total is
+/// `kernel + user`. Dpc and interrupt time are already inside kernel and are not added.
+///
+/// `NtQuerySystemInformation` and `RegGetValueW` are imported from `ntdll` and `advapi32`.
+/// Blood 0.0.28 only allows an `@indirect` call when the program root opens `std.Unsafe`,
+/// and this layer cannot do that, so the exports are linked directly instead of resolved
+/// with `GetProcAddress`. The model is `ProcessorNameString` under
+/// `HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0`. A missing model is `None`.
+/// It does not fail the counters.
+///
+/// Machines with more than 64 logical processors use processor groups. One group is read with
+/// `NtQuerySystemInformation`. More than one group is read with `NtQuerySystemInformationEx`,
+/// one `u16` group number at a time, and concatenated in group order. The result is kept only
+/// when its length equals `GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)`.
+namespace rv.cpu
+
+/// `sizeof(SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION)` on Windows, including the tail padding.
+priv const WIN_PERF_BYTES: u64 = 48
+priv const WIN_OFF_IDLE: u64 = 0
+priv const WIN_OFF_KERNEL: u64 = 8
+priv const WIN_OFF_USER: u64 = 16
+/// `SystemProcessorPerformanceInformation`.
+priv const WIN_PERF_CLASS: u32 = 8
+priv const WIN_STATUS_INFO_LENGTH_MISMATCH: u32 = 0xC0000004
+priv const WIN_STATUS_BUFFER_TOO_SMALL: u32 = 0xC0000023
+priv const WIN_STATUS_ACCESS_DENIED: u32 = 0xC0000022
+/// `GetActiveProcessorCount` group number that means every group.
+priv const WIN_ALL_GROUPS: u16 = 0xFFFF
+/// `HKEY_LOCAL_MACHINE`, sign-extended the way the Windows headers define it.
+priv const HKEY_LOCAL_MACHINE: u64 = 0xFFFFFFFF80000002
+/// `RRF_RT_REG_SZ`: accept only a plain string.
+priv const RRF_RT_REG_SZ: u32 = 2
+priv const WIN_ERROR_MORE_DATA: i32 = 234
+priv const WIN_MODEL_CAP: u64 = 2048
+
+/// Foreign calls for the Windows reading. Every op is `@target(os: "windows")`.
+/// The program root provides this service; a library layer cannot provide a raw extern.
+pub shareable extern service WinOs {
+    @target(os: "windows")
+    priv fn get_active_processor_count(group: u16) -> u32 = "GetActiveProcessorCount";
+    @target(os: "windows")
+    priv fn get_active_processor_group_count() -> u16 = "GetActiveProcessorGroupCount";
+    @target(os: "windows")
+    priv fn nt_query_system_information(class: u32, @ptr mut buf: [u8], len: u32, mut ret_len: u32) -> u32 = "NtQuerySystemInformation";
+    @target(os: "windows")
+    priv fn nt_query_system_information_ex(
+        class: u32,
+        @ptr input: [u8],
+        input_len: u32,
+        @ptr mut buf: [u8],
+        len: u32,
+        mut ret_len: u32,
+    ) -> u32 = "NtQuerySystemInformationEx";
+    @target(os: "windows")
+    priv fn reg_get_value_w(
+        hkey: u64,
+        @ptr sub_key: [u16],
+        @ptr value: [u16],
+        flags: u32,
+        mut kind: u32,
+        @ptr mut data: [u8],
+        mut cb: u32,
+    ) -> i32 = "RegGetValueW";
+}
+
+/// One record per logical processor, in the order the kernel returned them.
+/// A length that is not a positive multiple of 48 is `.Malformed`. A time with the high bit
+/// set, or a kernel time smaller than idle, is `.Malformed`.
+pub fn decode_processor_performance(b: [u8]) -> Vec<rv.core.CoreTicks> fails { rv.core.CollectError } {
+    if b.len() == 0 || b.len() % WIN_PERF_BYTES != 0 { fail .Malformed }
+    let n = b.len() / WIN_PERF_BYTES
+    if n > MAX_CORES { fail .Malformed }
+    let out = Vec.with_capacity<rv.core.CoreTicks>(n)
+    for i in 0..n {
+        let at = i * WIN_PERF_BYTES
+        let idle = perf_time(b, at + WIN_OFF_IDLE)?
+        let kernel = perf_time(b, at + WIN_OFF_KERNEL)?
+        let user = perf_time(b, at + WIN_OFF_USER)?
+        if kernel < idle { fail .Malformed }
+        let busy = must_add(kernel - idle, user)?
+        let total = must_add(kernel, user)?
+        out.push(rv.core.CoreTicks { busy, total })
+    }
+    out
+}
+
+/// UTF-16LE registry bytes, stopping at the first NUL, with ASCII space trimmed.
+/// Odd lengths and empty names are `None`.
+pub fn decode_utf16_model(b: [u8]) -> Option<str> {
+    if b.len() < 2 { return .None }
+    let units = Vec.new<u16>()
+    let i: u64 = 0
+    while i + 1 < b.len() {
+        let unit = b[i].to_u16() | (b[i + 1].to_u16() << 8)
+        if unit == 0 { break }
+        units.push(unit)
+        i += 2
+    }
+    if units.len() == 0 { return .None }
+    let raw = std.utf16.utf16_to_utf8_lossy(units.view_of())
+    let text = raw.trim()
+    if text.is_empty() { .None } else { .Some(text.clone()) }
+}
+
+priv fn read_windows() -> rv.core.CpuReading needs { WinOs } fails { rv.core.CollectError } {
+    if !(std.os.target() is .Windows) { fail .Unsupported }
+    let bytes = win_performance_bytes()?
+    let taken = std.perf.now_ns()
+    let cores = decode_processor_performance(bytes.view_of())?
+    let model = win_model()
+    rv.core.CpuReading { taken_ns: taken, cores, model }
+}
+
+priv fn perf_time(b: [u8], at: u64) -> u64 fails { rv.core.CollectError } {
+    let .Some(v) = le_u64(b, at) else { fail .Malformed }
+    if v > std.i64.MAX.to_u64() { fail .Malformed }
+    v
+}
+
+priv fn nt_ok(status: u32) -> bool {
+    status < 0x80000000
+}
+
+/// Signed NTSTATUS. Failures stay negative so they are not mistaken for a Win32 errno.
+priv fn ntstatus_i64(status: u32) -> i64 {
+    if status < 0x80000000 {
+        status.to_i64()
+    } else {
+        status.to_i64() - 0x100000000
+    }
+}
+
+priv fn win_performance_bytes() -> std.bytes.Bytes needs { WinOs } fails { rv.core.CollectError } {
+    if !(std.os.target() is .Windows) { fail .Unsupported }
+    let groups = WinOs.get_active_processor_group_count()
+    let expected = WinOs.get_active_processor_count(WIN_ALL_GROUPS)
+    if groups == 0 || expected == 0 || expected.to_u64() > MAX_CORES { fail .Unsupported }
+    let bytes = if groups == 1 {
+        win_query(.None, expected.to_u64() * WIN_PERF_BYTES)?
+    } else {
+        win_query_groups(groups)?
+    }
+    if bytes.len() / WIN_PERF_BYTES != expected.to_u64() { fail .Malformed }
+    bytes
+}
+
+priv fn win_query_groups(groups: u16) -> std.bytes.Bytes needs { WinOs } fails { rv.core.CollectError } {
+    if !(std.os.target() is .Windows) { fail .Unsupported }
+    let all = std.bytes.Bytes.new()
+    for g in 0..groups.to_u64() {
+        let n = WinOs.get_active_processor_count(g.to_u16())
+        if n == 0 { continue }
+        let part = win_query(.Some(g.to_u16()), n.to_u64() * WIN_PERF_BYTES)?
+        all.push_bytes(part.view_of())
+    }
+    all
+}
+
+/// One `NtQuerySystemInformation` or `NtQuerySystemInformationEx` read.
+/// `group` selects the Ex form. The buffer grows on `STATUS_INFO_LENGTH_MISMATCH`.
+priv fn win_query(group: Option<u16>, hint: u64) -> std.bytes.Bytes needs { WinOs } fails { rv.core.CollectError } {
+    if !(std.os.target() is .Windows) { fail .Unsupported }
+    let cap = if hint == 0 { WIN_PERF_BYTES } else { hint }
+    for _try in 0..6 {
+        if cap == 0 || cap > MAX_CORES * WIN_PERF_BYTES || cap % WIN_PERF_BYTES != 0 { fail .Malformed }
+        if cap > std.u32.MAX.to_u64() { fail .Malformed }
+        let buf = std.bytes.Bytes.zeroed(cap)
+        let ret: u32 = 0
+        let status = match group {
+            .None => {
+                let view = buf.slice_mut(0, cap)
+                WinOs.nt_query_system_information(WIN_PERF_CLASS, mut view, cap.to_u32(), mut ret)
+            },
+            .Some(g) => {
+                let input = std.bytes.Bytes.with_capacity(2)
+                input.push_u16_le(g)
+                let inn = input.view_of()
+                let view = buf.slice_mut(0, cap)
+                WinOs.nt_query_system_information_ex(WIN_PERF_CLASS, inn, 2, mut view, cap.to_u32(), mut ret)
+            },
+        }
+        if nt_ok(status) {
+            let used = if ret > 0 && ret.to_u64() <= cap { ret.to_u64() } else { cap }
+            if used == 0 || used % WIN_PERF_BYTES != 0 { fail .Malformed }
+            return prefix_bytes(move buf, used)
+        }
+        if status == WIN_STATUS_ACCESS_DENIED { fail .Denied }
+        if status == WIN_STATUS_INFO_LENGTH_MISMATCH || status == WIN_STATUS_BUFFER_TOO_SMALL {
+            let next = if ret.to_u64() > cap { align_perf(ret.to_u64()) } else { cap * 2 }
+            if next <= cap { fail .Malformed }
+            cap = next
+            continue
+        }
+        fail .Os { code: ntstatus_i64(status) }
+    }
+    fail .Malformed
+}
+
+priv fn align_perf(n: u64) -> u64 {
+    if n > MAX_CORES * WIN_PERF_BYTES { return n }
+    let records = (n + WIN_PERF_BYTES - 1) / WIN_PERF_BYTES
+    records * WIN_PERF_BYTES
+}
+
+priv fn prefix_bytes(move src: std.bytes.Bytes, n: u64) -> std.bytes.Bytes {
+    if n >= src.len() { return move src }
+    let out = std.bytes.Bytes.with_capacity(n)
+    out.push_bytes(src.view_of()[0..n])
+    out
+}
+
+priv fn win_model() -> Option<str> needs { WinOs } {
+    if !(std.os.target() is .Windows) { return .None }
+    let sub = wide_z("HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0")
+    let value = wide_z("ProcessorNameString")
+    reg_string(sub.view_of(), value.view_of())
+}
+
+priv fn wide_z(s: str) -> Vec<u16> {
+    let v = std.utf16.utf8_to_utf16(s)
+    v.push(0)
+    v
+}
+
+priv fn reg_string(sub: [u16], value: [u16]) -> Option<str> needs { WinOs } {
+    if !(std.os.target() is .Windows) { return .None }
+    let cap: u64 = 512
+    for _try in 0..2 {
+        if cap > WIN_MODEL_CAP || cap > std.u32.MAX.to_u64() { return .None }
+        let data = std.bytes.Bytes.zeroed(cap)
+        let cb: u32 = cap.to_u32()
+        let kind: u32 = 0
+        let view = data.slice_mut(0, cap)
+        let rc = WinOs.reg_get_value_w(HKEY_LOCAL_MACHINE, sub, value, RRF_RT_REG_SZ, mut kind, mut view, mut cb)
+        if rc == 0 {
+            let n = if cb.to_u64() <= cap { cb.to_u64() } else { cap }
+            return decode_utf16_model(data.view_of()[0..n])
+        }
+        if rc == WIN_ERROR_MORE_DATA && cb.to_u64() > cap {
+            cap = cb.to_u64()
+            continue
+        }
+        return .None
+    }
+    .None
+}

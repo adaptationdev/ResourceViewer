@@ -1,0 +1,197 @@
+/// Linux CPU times from `/proc/stat` and the model line from `/proc/cpuinfo`.
+///
+/// `guest` is already inside `user`, and `guest_nice` is already inside `nice`, so neither
+/// is added again. `iowait` counts as idle. `irq`, `softirq` and `steal` count as busy.
+/// Listed `cpuN` lines come back in ascending index order. A hole is an offline core and is
+/// skipped: no zero tick is invented. A duplicate index is `.Malformed`. The vector position
+/// is then not the OS core number. If one core goes offline and another comes online between
+/// two readings, the lengths still match and the pairs do not. `CoreTicks` has no index field.
+namespace rv.cpu
+
+/// `/proc/stat` or `/proc/cpuinfo` larger than this is refused rather than buffered whole.
+priv const LINUX_TEXT_CAP: u64 = 2_097_152
+
+/// Listed `cpuN` lines of `/proc/stat` as cumulative busy and total ticks, in ascending index order.
+/// Offline indexes are omitted. The aggregate `cpu` line is not a core. Optional fields after
+/// `idle` default to absent (they are not added); fewer than `user nice system idle` is `.Malformed`.
+pub fn decode_proc_stat(b: [u8]) -> Vec<rv.core.CoreTicks> fails { rv.core.CollectError } {
+    if b.len() == 0 || b.len() > LINUX_TEXT_CAP { fail .Malformed }
+    let slots: Vec<Option<rv.core.CoreTicks>> = []
+    let at: u64 = 0
+    while at < b.len() {
+        let end = line_end(b, at)
+        let line_end_body = if end > at && b[end - 1] == '\r' { end - 1 } else { end }
+        match classify_cpu_line(b, at, line_end_body)? {
+            .Skip => (),
+            .Core { index } => {
+                if index >= MAX_CORES { fail .Malformed }
+                let name_end = at + 3
+                let digits = name_end
+                while digits < line_end_body && is_digit(b[digits]) { digits += 1 }
+                let ticks = core_ticks(b, digits, line_end_body)?
+                let need = index + 1
+                if slots.len() < need {
+                    slots.reserve(need - slots.len())
+                    while slots.len() < need { slots.push(.None) }
+                }
+                if slots[index] is .Some(_) { fail .Malformed }
+                slots[index] = .Some(ticks)
+            },
+        }
+        at = if end < b.len() { end + 1 } else { end }
+    }
+    if slots.len() == 0 { fail .Malformed }
+    let cores = Vec.with_capacity<rv.core.CoreTicks>(slots.len())
+    for slot in slots {
+        if slot is .Some(ticks) { cores.push(ticks) }
+    }
+    cores
+}
+
+/// First `model name` in `/proc/cpuinfo`, otherwise the first `Hardware` line.
+/// No model line is `None`, not an empty string and not a guessed name.
+pub fn decode_cpuinfo_model(b: [u8]) -> Option<str> {
+    if b.len() > LINUX_TEXT_CAP { return .None }
+    let model: Option<str> = .None
+    let hardware: Option<str> = .None
+    let at: u64 = 0
+    while at < b.len() {
+        let end = line_end(b, at)
+        let body = if end > at && b[end - 1] == '\r' { end - 1 } else { end }
+        if model is .None {
+            if line_value(b, at, body, "model name") is .Some(v) { model = .Some(v) }
+        }
+        if hardware is .None {
+            if line_value(b, at, body, "Hardware") is .Some(v) { hardware = .Some(v) }
+        }
+        at = if end < b.len() { end + 1 } else { end }
+    }
+    if model is .Some(v) { .Some(v) } else { hardware }
+}
+
+@derive(Copy)
+priv enum CpuLineKind { Skip, Core { index: u64 } }
+
+priv fn read_linux() -> rv.core.CpuReading needs { std.sys.Fs } fails { rv.core.CollectError } {
+    if !(std.os.target() is .Linux) { fail .Unsupported }
+    let stat = try { std.sys.Fs.read("/proc/stat")? } catch { e => fail io_to_collect(e) }
+    let taken = std.perf.now_ns()
+    let cores = decode_proc_stat(stat.view_of())?
+    let model: Option<str> = match try std.sys.Fs.read("/proc/cpuinfo") {
+        .Ok(info) => decode_cpuinfo_model(info.view_of()),
+        .Err(std.sys.IoError { .. }) => .None,
+    }
+    rv.core.CpuReading { taken_ns: taken, cores, model }
+}
+
+priv fn line_end(b: [u8], at: u64) -> u64 {
+    let i = at
+    while i < b.len() && b[i] != '\n' { i += 1 }
+    i
+}
+
+priv fn is_ws(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\r'
+}
+
+priv fn is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+/// `Skip` for the aggregate `cpu` line and for unrelated lines. `Core` for `cpuN`.
+/// A `cpu` token that is neither the aggregate nor `cpuN` is `.Malformed`.
+priv fn classify_cpu_line(b: [u8], at: u64, end: u64) -> CpuLineKind fails { rv.core.CollectError } {
+    if end < at + 3 || !b[at..at + 3].eq("cpu") { return .Skip }
+    if end == at + 3 { fail .Malformed }
+    let next = b[at + 3]
+    if is_ws(next) { return .Skip }
+    if !is_digit(next) { fail .Malformed }
+    let i = at + 3
+    let index: u64 = 0
+    while i < end && is_digit(b[i]) {
+        let d = (b[i] - '0').to_u64()
+        if index > (std.u64.MAX - d) / 10 { fail .Malformed }
+        index = index * 10 + d
+        i += 1
+    }
+    if i < end && !is_ws(b[i]) { fail .Malformed }
+    .Core { index }
+}
+
+/// Busy and total from the numeric fields of one `cpuN` line.
+priv fn core_ticks(b: [u8], start: u64, end: u64) -> rv.core.CoreTicks fails { rv.core.CollectError } {
+    let fields = dec_fields(b, start, end)?
+    if fields.len() < 4 { fail .Malformed }
+    let user = fields[0]
+    let nice = fields[1]
+    let system = fields[2]
+    let idle = fields[3]
+    let iowait = field_or_absent(fields, 4)
+    let irq = field_or_absent(fields, 5)
+    let softirq = field_or_absent(fields, 6)
+    let steal = field_or_absent(fields, 7)
+    let guest = field_or_absent(fields, 8)
+    let guest_nice = field_or_absent(fields, 9)
+    // guest is a subset of user, guest_nice of nice. A larger guest means the line is corrupt.
+    if guest > user || guest_nice > nice { fail .Malformed }
+    let busy = must_sum([user, nice, system, irq, softirq, steal])?
+    let idle_side = must_add(idle, iowait)?
+    let total = must_add(busy, idle_side)?
+    rv.core.CoreTicks { busy, total }
+}
+
+/// Missing optional `/proc/stat` fields are absent counters from an older kernel, not a measured zero.
+priv fn field_or_absent(fields: [u64], index: u64) -> u64 {
+    if index < fields.len() { fields[index] } else { 0 }
+}
+
+priv fn dec_fields(b: [u8], start: u64, end: u64) -> Vec<u64> fails { rv.core.CollectError } {
+    let out = Vec.new<u64>()
+    let i = start
+    while i < end {
+        while i < end && is_ws(b[i]) { i += 1 }
+        if i >= end { break }
+        let s = i
+        while i < end && !is_ws(b[i]) { i += 1 }
+        let .Some(n) = parse_dec(b, s, i) else { fail .Malformed }
+        if out.len() == 16 { fail .Malformed }
+        out.push(n)
+    }
+    out
+}
+
+priv fn parse_dec(b: [u8], start: u64, end: u64) -> Option<u64> {
+    if start >= end { return .None }
+    let n: u64 = 0
+    for i in start..end {
+        let c = b[i]
+        if c < '0' || c > '9' { return .None }
+        let d = (c - '0').to_u64()
+        if n > (std.u64.MAX - d) / 10 { return .None }
+        n = n * 10 + d
+    }
+    .Some(n)
+}
+
+/// Value after `key` and a colon on one line, trimmed. `None` when the key does not match.
+priv fn line_value(b: [u8], at: u64, end: u64, key: str) -> Option<str> {
+    let colon = at
+    while colon < end && b[colon] != ':' { colon += 1 }
+    if colon >= end { return .None }
+    let key_bytes = trim_bytes(b[at..colon])
+    if key_bytes.len() != key.len() { return .None }
+    for i in 0..key.len() {
+        if key_bytes[i] != key.byte(i) { return .None }
+    }
+    let raw = std.text.from_utf8_lossy(trim_bytes(b[colon + 1..end]))
+    let text = raw.trim()
+    if text.is_empty() { .None } else { .Some(text.clone()) }
+}
+
+priv fn trim_bytes(b: [u8]) -> [u8] {
+    let s: u64 = 0
+    let e = b.len()
+    while s < e && is_ws(b[s]) { s += 1 }
+    while e > s && is_ws(b[e - 1]) { e -= 1 }
+    b[s..e]
+}

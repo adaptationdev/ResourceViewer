@@ -1,9 +1,240 @@
 namespace rv.cpu
 
-test "stub is unsupported on every OS" {
-    provide { std.sys.Fs.Empty, rv.cpu.Live } {
-        // The stub never reads anything: every OS answers `.Unsupported`, never a fake value.
-        let err: Option<rv.core.CollectError> = try { let _ = rv.core.Cpu.read()?; .None } catch { e => .Some(e) }
-        assert err is .Some(.Unsupported)
+priv fn bytes_of(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    b
+}
+
+priv fn win_record(idle: u64, kernel: u64, user: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(48)
+    b.push_u64_le(idle)
+    b.push_u64_le(kernel)
+    b.push_u64_le(user)
+    b.push_u64_le(0)
+    b.push_u64_le(0)
+    b.push_u32_le(0)
+    b.push_u32_le(0)
+    b
+}
+
+priv fn darwin_record(user: u32, system: u32, idle: u32, nice: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(16)
+    b.push_u32_le(user)
+    b.push_u32_le(system)
+    b.push_u32_le(idle)
+    b.push_u32_le(nice)
+    b
+}
+
+test "linux normal stat counts guest once and iowait as idle" {
+    // user nice system idle iowait irq softirq steal guest guest_nice
+    // guest 30 is already inside user 100. iowait 20 is idle, not busy.
+    let text = "cpu  200 20 80 2000 40 10 6 4 60 8\ncpu0 100 10 50 1000 20 5 3 2 30 4\ncpu1 100 10 30 1000 20 5 3 2 30 4\nintr 9\n"
+    let cores = decode_proc_stat(bytes_of(text).view_of())?
+    assert cores.len() == 2
+    assert cores[0] == rv.core.CoreTicks { busy: 170, total: 1190 }
+    assert cores[1] == rv.core.CoreTicks { busy: 150, total: 1170 }
+}
+
+test "linux one core" {
+    let cores = decode_proc_stat(bytes_of("cpu  4 0 1 10\ncpu0 4 0 1 10\n").view_of())?
+    assert cores.len() == 1
+    assert cores[0] == rv.core.CoreTicks { busy: 5, total: 15 }
+}
+
+test "linux many cores follow the cpu index, not the file order" {
+    let text = "cpu  1 0 0 1\n"
+    for n in 0..8 {
+        let i = 7 - n
+        text.push("cpu${i} ${i + 1} 0 0 10\n")
+    }
+    let cores = decode_proc_stat(bytes_of(text).view_of())?
+    assert cores.len() == 8
+    for i in 0..8 {
+        assert cores[i] == rv.core.CoreTicks { busy: i + 1, total: i + 11 }
+    }
+}
+
+test "linux truncated and malformed stat lines do not trap" {
+    assert (try decode_proc_stat(bytes_of("").view_of())) is .Err(.Malformed)
+    assert (try decode_proc_stat(bytes_of("cpu  1 2 3 4\n").view_of())) is .Err(.Malformed)
+    assert (try decode_proc_stat(bytes_of("cpu0 1 2 3\n").view_of())) is .Err(.Malformed)
+    assert (try decode_proc_stat(bytes_of("cpu0 1 2 no 4\n").view_of())) is .Err(.Malformed)
+    assert (try decode_proc_stat(bytes_of("cpu0 1 2 3 4\ncpu0 5 0 0 1\n").view_of())) is .Err(.Malformed)
+    // guest larger than user would be counted twice if it were added on top, and is corrupt.
+    assert (try decode_proc_stat(bytes_of("cpu0 10 0 0 1 0 0 0 0 11\n").view_of())) is .Err(.Malformed)
+    let huge = "cpu0 18446744073709551615 1 0 0\n"
+    assert (try decode_proc_stat(bytes_of(huge).view_of())) is .Err(.Malformed)
+}
+
+test "linux offline cores stay in index order and holes are not ticks" {
+    // cpu1 is offline. Both listed cores are returned, and no zero tick is inserted.
+    let pair = decode_proc_stat(bytes_of("cpu0 1 2 3 4\ncpu2 1 2 3 4\n").view_of())?
+    assert pair.len() == 2
+    assert pair[0] == rv.core.CoreTicks { busy: 6, total: 10 }
+    assert pair[1] == rv.core.CoreTicks { busy: 6, total: 10 }
+    // cpu1, cpu3 and cpu4 are offline. File order is not index order.
+    let text = "cpu  9 0 0 1\ncpu5 5 0 0 10\ncpu0 1 0 0 10\ncpu2 3 0 0 10\n"
+    let cores = decode_proc_stat(bytes_of(text).view_of())?
+    assert cores.len() == 3
+    assert cores[0] == rv.core.CoreTicks { busy: 1, total: 11 }
+    assert cores[1] == rv.core.CoreTicks { busy: 3, total: 13 }
+    assert cores[2] == rv.core.CoreTicks { busy: 5, total: 15 }
+    // cpu0 itself can be offline, and a duplicate stays malformed when there are holes.
+    let tail = decode_proc_stat(bytes_of("cpu3 2 0 0 10\n").view_of())?
+    assert tail.len() == 1
+    assert tail[0] == rv.core.CoreTicks { busy: 2, total: 12 }
+    let twice = "cpu0 1 0 0 10\ncpu4 1 0 0 10\ncpu4 2 0 0 10\n"
+    assert (try decode_proc_stat(bytes_of(twice).view_of())) is .Err(.Malformed)
+}
+
+test "linux cpuinfo model prefers model name, then Hardware" {
+    let named = bytes_of("processor\t: 0\nmodel name\t: Example CPU\nHardware\t: Example Board\n")
+    assert decode_cpuinfo_model(named.view_of()) == .Some("Example CPU")
+    let board = bytes_of("processor\t: 0\nHardware\t: Example SoC\n")
+    assert decode_cpuinfo_model(board.view_of()) == .Some("Example SoC")
+    assert decode_cpuinfo_model(bytes_of("processor\t: 0\n").view_of()) is .None
+    let junk = std.bytes.Bytes.zeroed(4)
+    junk.push_byte(0xff)
+    assert decode_cpuinfo_model(junk.view_of()) is .None
+}
+
+test "windows normal performance records subtract idle from kernel" {
+    let b = win_record(1000, 1300, 200)
+    b.push_bytes(win_record(10, 10, 0).view_of())
+    let cores = decode_processor_performance(b.view_of())?
+    assert cores.len() == 2
+    assert cores[0] == rv.core.CoreTicks { busy: 500, total: 1500 }
+    assert cores[1] == rv.core.CoreTicks { busy: 0, total: 10 }
+}
+
+test "windows one core" {
+    let cores = decode_processor_performance(win_record(5, 8, 2).view_of())?
+    assert cores.len() == 1
+    assert cores[0] == rv.core.CoreTicks { busy: 5, total: 10 }
+}
+
+test "windows many cores" {
+    let b = std.bytes.Bytes.new()
+    for i in 0..8 {
+        let n = i + 1
+        b.push_bytes(win_record(n, n + 3, 1).view_of())
+    }
+    let cores = decode_processor_performance(b.view_of())?
+    assert cores.len() == 8
+    for i in 0..8 {
+        assert cores[i] == rv.core.CoreTicks { busy: 4, total: i + 5 }
+    }
+}
+
+test "windows truncated performance buffers do not trap" {
+    assert (try decode_processor_performance(std.bytes.Bytes.zeroed(0).view_of())) is .Err(.Malformed)
+    assert (try decode_processor_performance(std.bytes.Bytes.zeroed(47).view_of())) is .Err(.Malformed)
+    assert (try decode_processor_performance(std.bytes.Bytes.zeroed(49).view_of())) is .Err(.Malformed)
+    let bad = win_record(50, 40, 1)
+    assert (try decode_processor_performance(bad.view_of())) is .Err(.Malformed)
+    // Kernel time with the sign bit set, in one 48-byte record.
+    let flipped = std.bytes.Bytes.new()
+    flipped.push_u64_le(1)
+    flipped.push_u64_le(0x8000000000000000)
+    flipped.push_u64_le(1)
+    flipped.push_u64_le(0)
+    flipped.push_u64_le(0)
+    flipped.push_u32_le(0)
+    flipped.push_u32_le(0)
+    assert (try decode_processor_performance(flipped.view_of())) is .Err(.Malformed)
+}
+
+test "registry model trims spaces and stops at the first nul" {
+    let b = std.bytes.Bytes.new()
+    for u in [32u16, 32, 69, 120, 97, 109, 112, 108, 101, 32, 67, 80, 85, 0, 90] {
+        b.push_u16_le(u)
+    }
+    assert decode_utf16_model(b.view_of()) == .Some("Example CPU")
+    assert decode_utf16_model(std.bytes.Bytes.zeroed(3).view_of()) is .None
+    assert decode_utf16_model(std.bytes.Bytes.zeroed(0).view_of()) is .None
+}
+
+test "a signed ntstatus stays negative" {
+    // STATUS_ACCESS_DENIED as a signed NTSTATUS, not a made-up errno.
+    assert ntstatus_i64(0xC0000022) == -1073741790
+}
+
+test "darwin normal load keeps user, system and nice busy" {
+    let b = darwin_record(10, 4, 100, 1)
+    b.push_bytes(darwin_record(0, 0, 7, 0).view_of())
+    let cores = decode_host_cpu_load(b.view_of())?
+    assert cores.len() == 2
+    assert cores[0] == rv.core.CoreTicks { busy: 15, total: 115 }
+    assert cores[1] == rv.core.CoreTicks { busy: 0, total: 7 }
+}
+
+test "darwin one core" {
+    let cores = decode_host_cpu_load(darwin_record(3, 1, 8, 2).view_of())?
+    assert cores.len() == 1
+    assert cores[0] == rv.core.CoreTicks { busy: 6, total: 14 }
+}
+
+test "darwin many cores" {
+    let b = std.bytes.Bytes.new()
+    for i in 0..8 {
+        b.push_bytes(darwin_record((i + 1).to_u32(), 0, 10, 0).view_of())
+    }
+    let cores = decode_host_cpu_load(b.view_of())?
+    assert cores.len() == 8
+    for i in 0..8 {
+        assert cores[i] == rv.core.CoreTicks { busy: i + 1, total: i + 11 }
+    }
+}
+
+test "darwin truncated load buffers do not trap" {
+    assert (try decode_host_cpu_load(std.bytes.Bytes.zeroed(0).view_of())) is .Err(.Malformed)
+    assert (try decode_host_cpu_load(std.bytes.Bytes.zeroed(15).view_of())) is .Err(.Malformed)
+    assert (try decode_host_cpu_load(std.bytes.Bytes.zeroed(17).view_of())) is .Err(.Malformed)
+}
+
+test "a wrapped darwin tick stays the low 32 bits and the ratio gaps" {
+    // A counter that has wrapped is the small raw value. The previous reading is not stored here.
+    let cores = decode_host_cpu_load(darwin_record(1, 0, 0, 0).view_of())?
+    assert cores[0] == rv.core.CoreTicks { busy: 1, total: 1 }
+    let before = rv.core.CoreTicks { busy: 100, total: 4000000000 }
+    assert rv.core.busy_ratio(before, cores[0]) is .None
+}
+
+test "max darwin ticks do not trap" {
+    let cores = decode_host_cpu_load(darwin_record(0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF).view_of())?
+    assert cores[0].busy == 0xFFFFFFFFu64 * 3
+    assert cores[0].total == 0xFFFFFFFFu64 * 4
+}
+
+test "file errors keep the failure class" {
+    assert io_to_collect(std.sys.io(.NotFound, "/proc/stat")) is .Unsupported
+    assert io_to_collect(std.sys.io(.Denied, "/proc/stat")) is .Denied
+    assert io_to_collect(std.sys.io(.NotPermitted, "/proc/stat")) is .Denied
+    assert io_to_collect(std.sys.io(.Other { code: 5 }, "/proc/stat")) == .Os { code: 5 }
+}
+
+test "windows live read returns one counter per logical processor" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.sys.Fs.Empty, rv.cpu.WinOs, rv.cpu.DarwinOs, rv.cpu.Live } {
+        let first = rv.core.Cpu.read()?
+        let second = rv.core.Cpu.read()?
+        let expected = WinOs.get_active_processor_count(WIN_ALL_GROUPS)
+        assert expected > 0
+        assert first.cores.len() == expected.to_u64()
+        assert first.cores.len() >= 1
+        assert second.cores.len() == first.cores.len()
+        assert second.taken_ns >= first.taken_ns
+        for c in first.cores {
+            assert c.total > 0
+            assert c.busy <= c.total
+        }
+        for c in second.cores {
+            assert c.total > 0
+            assert c.busy <= c.total
+        }
+        // A normal install has a processor name. The text stays out of the assertion.
+        assert first.model is .Some(_)
     }
 }

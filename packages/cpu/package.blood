@@ -1,9 +1,28 @@
 /// `rv.cpu`: cumulative busy and total time per logical core, plus the CPU model.
-/// F00 ships the stub; F01 (docs/plan/features/F01-cpu.md) fills in the readers.
+/// Readers: Linux `/proc/stat` and `/proc/cpuinfo`, Windows processor performance
+/// information, macOS `host_processor_info`. Decoders are pure functions over bytes.
 Package {
     name: "rv.cpu"
     version: "0.1.0"
     caps: [.Fs]
     deps: [Dep { name: "rv.core" }]
-    ffi: Ffi { symbols: [] }
+    ffi: Ffi {
+        symbols: [
+            "GetActiveProcessorCount",
+            "GetActiveProcessorGroupCount",
+            "NtQuerySystemInformation",
+            "NtQuerySystemInformationEx",
+            "RegGetValueW",
+            "dlsym",
+            "host_processor_info",
+            "mach_host_self",
+            "mach_port_deallocate",
+            "memcpy",
+            "sysctlbyname",
+            "vm_deallocate",
+        ]
+        // Direct imports. An `@indirect` call needs `std.Unsafe` at the program
+        // root, and this package's layer cannot open that.
+        windows: Link { libs: ["ntdll", "advapi32"] }
+    }
 }
