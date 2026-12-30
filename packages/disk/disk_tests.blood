@@ -2,9 +2,10 @@ namespace rv.disk
 
 test "stubs are unsupported on every OS" {
     provide { std.sys.Fs.Empty, rv.disk.Live, rv.disk.volumes.Live } {
-        let activity = try { let _ = rv.core.Disk.read()?; false } catch { rv.core.CollectError.Unsupported => true, _ => false }
-        assert activity
-        let volumes = try { let _ = rv.core.Volumes.read()?; false } catch { rv.core.CollectError.Unsupported => true, _ => false }
-        assert volumes
+        // The stubs never read anything: every OS answers `.Unsupported`, never a fake value.
+        let activity: Option<rv.core.CollectError> = try { let _ = rv.core.Disk.read()?; .None } catch { e => .Some(e) }
+        assert activity is .Some(.Unsupported)
+        let volumes: Option<rv.core.CollectError> = try { let _ = rv.core.Volumes.read()?; .None } catch { e => .Some(e) }
+        assert volumes is .Some(.Unsupported)
     }
 }

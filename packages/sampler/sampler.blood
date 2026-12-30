@@ -12,6 +12,7 @@ pub struct Config {
 
 /// What a view can show for one metric: still loading, a value, the reason it is
 /// unavailable, or a value that has gone stale.
+@derive(Copy)
 pub enum Reading<T> {
     Loading
     Ready { value: T }
@@ -84,6 +85,7 @@ pub fn History.downsample(h: History, max_points: u64) -> Vec<Option<f32>> {
 
 /// Latest readings, rates and per-metric history. The F00 stub keeps nothing:
 /// every getter answers `Loading`. F06 implements the real store.
+@derive(Copy)
 pub struct Store {}
 
 pub fn Store.new() -> Store { Store {} }
@@ -107,6 +109,7 @@ pub fn Store.sensors(s: Store) -> Reading<rv.core.SensorReading> { .Loading }
 pub fn run_lanes(cfg: Config, move out: std.sync.Sink<rv.core.Update>, stop: std.sync.Atomic<bool>) needs { std.tasks.Tasks } {
     defer std.sync.Sink.release(move out)
     while !stop.load(.Acquire) {
-        try { std.tasks.sleep(std.time.millis(200))? } catch { _ => return }
+        // Cancellation ends the lane; `defer` above releases the sink either way.
+        try { std.tasks.sleep(std.time.millis(200))? } catch { std.tasks.Cancelled => return }
     }
 }

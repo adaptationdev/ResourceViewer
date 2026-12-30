@@ -3,7 +3,7 @@ namespace rv.cpu
 test "stub is unsupported on every OS" {
     provide { std.sys.Fs.Empty, rv.cpu.Live } {
         // The stub never reads anything: every OS answers `.Unsupported`, never a fake value.
-        let unsupported = try { let _ = rv.core.Cpu.read()?; false } catch { rv.core.CollectError.Unsupported => true, _ => false }
-        assert unsupported
+        let err: Option<rv.core.CollectError> = try { let _ = rv.core.Cpu.read()?; .None } catch { e => .Some(e) }
+        assert err is .Some(.Unsupported)
     }
 }

@@ -2,7 +2,8 @@ namespace rv.sensors
 
 test "stub is unsupported on every OS" {
     provide { std.sys.Fs.Empty, rv.sensors.Live } {
-        let unsupported = try { let _ = rv.core.Sensors.read()?; false } catch { rv.core.CollectError.Unsupported => true, _ => false }
-        assert unsupported
+        // The stub never reads anything: every OS answers `.Unsupported`, never a fake value.
+        let err: Option<rv.core.CollectError> = try { let _ = rv.core.Sensors.read()?; .None } catch { e => .Some(e) }
+        assert err is .Some(.Unsupported)
     }
 }

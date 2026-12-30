@@ -6,6 +6,7 @@ namespace rv.desktop.views.network
 @derive(Copy, Eq, Show)
 pub enum Msg { Poke }
 
+@derive(Copy)
 pub struct State { pub pokes: u64 = 0 }
 
 pub fn draw(s: State, mut v: ui.View<Msg>) {

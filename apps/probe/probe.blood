@@ -10,7 +10,7 @@ pub const GAP_MS: u64 = 500
 /// Continuous mode prints one round per second.
 pub const LOOP_MS: u64 = 1000
 
-@derive(cli.Command)
+@derive(Copy, cli.Command)
 pub struct Cli {
     @cli.Command(help: "print one round of every metric and exit") once: bool,
     @cli.Command(help: "print JSON instead of text") json: bool,

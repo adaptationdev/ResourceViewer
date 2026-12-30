@@ -2,7 +2,8 @@ namespace rv.memory
 
 test "stub is unsupported on every OS" {
     provide { std.sys.Fs.Empty, rv.memory.Live } {
-        let unsupported = try { let _ = rv.core.Memory.read()?; false } catch { rv.core.CollectError.Unsupported => true, _ => false }
-        assert unsupported
+        // The stub never reads anything: every OS answers `.Unsupported`, never a fake value.
+        let err: Option<rv.core.CollectError> = try { let _ = rv.core.Memory.read()?; .None } catch { e => .Some(e) }
+        assert err is .Some(.Unsupported)
     }
 }

@@ -20,9 +20,16 @@ pub fn spark<Msg>(mut v: ui.View<Msg>, key: str, data: [Option<f32>]) {
     v.text(key, "spark stub: ${data.len()} points", ui.StyleId.none())
 }
 
+/// Title, main value, secondary text for one metric tile.
+pub struct StatCard {
+    pub title: str
+    pub value: str
+    pub secondary: str
+}
+
 /// Title, main value, secondary text. F00 placeholder; F07 implements it.
-pub fn stat<Msg>(mut v: ui.View<Msg>, key: str, title: str, value: str, secondary: str) {
-    v.text(key, "${title}: ${value} (${secondary})", ui.StyleId.none())
+pub fn stat<Msg>(mut v: ui.View<Msg>, key: str, card: StatCard) {
+    v.text(key, "${card.title}: ${card.value} (${card.secondary})", ui.StyleId.none())
 }
 
 /// Ratio bar with warning and danger limits. F00 placeholder; F07 implements it.
