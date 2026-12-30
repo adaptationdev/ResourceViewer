@@ -4,6 +4,7 @@ Package {
     name: "rv.desktop"
     version: "0.1.0"
     entry: "rv.desktop.main"
+    windows: Windows { icon: "assets/icon.ico", product: "Resource Viewer", description: "Resource Viewer" }
     caps: [.Fs, .Stdio]
     deps: [
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }

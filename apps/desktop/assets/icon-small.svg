@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <title>Resource Viewer, simplified for 32 px and below</title>
+  <rect width="512" height="512" rx="104" fill="#18223a"/>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M128.7 407.3A180 180 0 1 1 383.3 407.3" stroke="#465778" stroke-width="64"/>
+    <path d="M128.7 407.3A180 180 0 1 1 401.6 174.2" stroke="#3fdca0" stroke-width="64"/>
+    <path d="M156 284H208L250 172L302 352L330 284H356" stroke="#ffffff" stroke-width="38"/>
+  </g>
+</svg>
