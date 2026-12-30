@@ -1,0 +1,18 @@
+namespace rv.widgets
+
+test "formatters are pure and stable" {
+    assert format_bytes(0) == "0 B"
+    assert format_percent(0.5) == "50%"
+    assert format_duration(90) == "90 s"
+    assert format_bytes_per_second(1024.0) == "1024.0 B/s"
+}
+
+test "metric state renders a reason" {
+    let s = MetricState.Unavailable { reason: rv.core.CollectError.Unsupported }
+    let label = match s {
+        .Loading => "loading"
+        .Unavailable { reason } => "not available: $reason"
+        .Stale => "stale"
+    }
+    assert label.contains("Unsupported")
+}

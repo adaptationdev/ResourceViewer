@@ -1,0 +1,19 @@
+/// `rv.probe`: prints every metric or its error; used by collector agents and CI.
+/// `probe --once [--json]`. Exit 0 when a metric is unavailable, 1 only when the
+/// probe itself fails, 2 on bad arguments.
+Package {
+    name: "rv.probe"
+    version: "0.1.0"
+    entry: "rv.probe.main"
+    caps: [.Env, .Fs, .Stdio, .Clock, .Process]
+    deps: [
+        Dep { name: "rv.core" }
+        Dep { name: "rv.cpu", caps: [.Fs], allow_ffi: true }
+        Dep { name: "rv.memory", caps: [.Fs], allow_ffi: true }
+        Dep { name: "rv.disk", caps: [.Fs], allow_ffi: true }
+        Dep { name: "rv.network", caps: [.Fs], allow_ffi: true }
+        Dep { name: "rv.processes", caps: [.Fs], allow_ffi: true }
+        Dep { name: "rv.gpu", caps: [.Fs], allow_ffi: true }
+        Dep { name: "rv.sensors", caps: [.Fs], allow_ffi: true }
+    ]
+}

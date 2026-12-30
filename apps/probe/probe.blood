@@ -1,0 +1,235 @@
+/// The Resource Viewer probe. One reading of every metric, printed as text or
+/// JSON, with the rate between two readings taken 500 ms apart. A metric that
+/// cannot be read is printed as an error and is not a probe failure.
+namespace rv.probe
+
+pub const VERSION: str = "rv.probe 0.1.0"
+
+/// How far apart the two readings of `--once` are: rates come from the delta.
+pub const GAP_MS: u64 = 500
+/// Continuous mode prints one round per second.
+pub const LOOP_MS: u64 = 1000
+
+@derive(cli.Command)
+pub struct Cli {
+    @cli.Command(help: "print one round of every metric and exit") once: bool,
+    @cli.Command(help: "print JSON instead of text") json: bool,
+}
+
+/// One entry per metric, always in `rv.core.Metric` order: either the reading or
+/// the failure, never a fake value.
+fn read_all() -> Vec<rv.core.Update>
+    needs { rv.core.Cpu, rv.core.Memory, rv.core.Disk, rv.core.Volumes, rv.core.Net, rv.core.Processes, rv.core.Gpus, rv.core.Sensors }
+{
+    let out = Vec.with_capacity<rv.core.Update>(8)
+    out.push(try { .Cpu(rv.core.Cpu.read()?) } catch { e => .Failed { metric: .Cpu, error: e } })
+    out.push(try { .Memory(rv.core.Memory.read()?) } catch { e => .Failed { metric: .Memory, error: e } })
+    out.push(try { .Disk(rv.core.Disk.read()?) } catch { e => .Failed { metric: .Disk, error: e } })
+    out.push(try { .Volumes(rv.core.Volumes.read()?) } catch { e => .Failed { metric: .Volumes, error: e } })
+    out.push(try { .Net(rv.core.Net.read()?) } catch { e => .Failed { metric: .Net, error: e } })
+    out.push(try { .Processes(rv.core.Processes.read()?) } catch { e => .Failed { metric: .Processes, error: e } })
+    out.push(try { .Gpus(rv.core.Gpus.read()?) } catch { e => .Failed { metric: .Gpus, error: e } })
+    out.push(try { .Sensors(rv.core.Sensors.read()?) } catch { e => .Failed { metric: .Sensors, error: e } })
+    out
+}
+
+fn metric_name(m: rv.core.Metric) -> str {
+    match m {
+        .Cpu => "cpu",
+        .Memory => "memory",
+        .Disk => "disk",
+        .Volumes => "volumes",
+        .Net => "net",
+        .Processes => "processes",
+        .Gpus => "gpus",
+        .Sensors => "sensors",
+    }
+}
+
+fn error_name(e: rv.core.CollectError) -> str {
+    match e {
+        .Unsupported => "Unsupported",
+        .Denied => "Denied",
+        .Gone => "Gone",
+        .Malformed => "Malformed",
+        .Os { code } => "Os ${code}",
+    }
+}
+
+fn total_ticks(cores: [rv.core.CoreTicks]) -> rv.core.CoreTicks {
+    let out = rv.core.CoreTicks {}
+    for c in cores {
+        out.busy += c.busy
+        out.total += c.total
+    }
+    out
+}
+
+fn device_counters(devices: [rv.core.DiskCounters], name: str) -> Option<(u64, u64)> {
+    for d in devices {
+        if d.name == name { return .Some((d.read_bytes, d.write_bytes)) }
+    }
+    .None
+}
+
+fn interface_counters(interfaces: [rv.core.NetCounters], name: str) -> Option<(u64, u64)> {
+    for i in interfaces {
+        if i.name == name { return .Some((i.rx_bytes, i.tx_bytes)) }
+    }
+    .None
+}
+
+fn rate(r: Option<f64>) -> str {
+    if r is .Some(x) { "${x} B/s" } else { "-" }
+}
+
+/// Text lines for one metric: the reading, plus the rate against the previous
+/// reading of the same metric when there is one.
+fn describe(prev: Option<[rv.core.Update]>, index: u64, now: rv.core.Update, mut lines: Vec<str>) {
+    // The previous round, but only when it has an entry at `index`.
+    let before: Option<[rv.core.Update]> = if prev is .Some(p) { if index < p.len() { .Some(p) } else { .None } } else { .None }
+    match now {
+        .Failed { metric, error } => lines.push("${metric_name(metric)}: not available (${error_name(error)})"),
+        .Cpu(r) => {
+            let model = if r.model is .Some(m) { " [${m}]" } else { "" }
+            lines.push("cpu: ${r.cores.len()} core(s)${model}")
+            if before is .Some(p) {
+                match p[index] {
+                    .Cpu(q) => {
+                        let ratio = rv.core.busy_ratio(total_ticks(q.cores.view_of()), total_ticks(r.cores.view_of()))
+                        if ratio is .Some(x) { lines.push("  busy: ${(x * 100.0).to_u64()}%") } else { lines.push("  busy: -") }
+                    },
+                    _ => (),
+                }
+            }
+        },
+        .Memory(r) => {
+            let cached = if r.cached is .Some(c) { "${c}" } else { "-" }
+            lines.push("memory: total ${r.total} B, available ${r.available} B, cached ${cached} B, swap ${r.swap_used}/${r.swap_total} B")
+        },
+        .Disk(r) => {
+            lines.push("disk: ${r.devices.len()} device(s)")
+            for d in r.devices {
+                if before is .Some(p) {
+                    match p[index] {
+                        .Disk(q) => {
+                            match device_counters(q.devices.view_of(), d.name) {
+                                .Some((read_before, write_before)) => {
+                                    let rd = rv.core.per_second(read_before, d.read_bytes, q.taken_ns, r.taken_ns)
+                                    let wr = rv.core.per_second(write_before, d.write_bytes, q.taken_ns, r.taken_ns)
+                                    lines.push("  ${d.name}: read ${rate(rd)}, write ${rate(wr)}")
+                                },
+                                .None => lines.push("  ${d.name}: read -, write - (new device)"),
+                            }
+                        },
+                        _ => (),
+                    }
+                } else {
+                    lines.push("  ${d.name}: read ${d.read_bytes} B, write ${d.write_bytes} B")
+                }
+            }
+        },
+        .Volumes(r) => {
+            lines.push("volumes: ${r.volumes.len()} volume(s)")
+            for vol in r.volumes {
+                lines.push("  ${vol.mount} (${vol.filesystem}): total ${vol.total} B, available ${vol.available} B")
+            }
+        },
+        .Net(r) => {
+            lines.push("net: ${r.interfaces.len()} interface(s)")
+            for i in r.interfaces {
+                if before is .Some(p) {
+                    match p[index] {
+                        .Net(q) => {
+                            match interface_counters(q.interfaces.view_of(), i.name) {
+                                .Some((rx_before, tx_before)) => {
+                                    let rx = rv.core.per_second(rx_before, i.rx_bytes, q.taken_ns, r.taken_ns)
+                                    let tx = rv.core.per_second(tx_before, i.tx_bytes, q.taken_ns, r.taken_ns)
+                                    lines.push("  ${i.name}: rx ${rate(rx)}, tx ${rate(tx)}")
+                                },
+                                .None => lines.push("  ${i.name}: rx -, tx - (new interface)"),
+                            }
+                        },
+                        _ => (),
+                    }
+                } else {
+                    lines.push("  ${i.name}: rx ${i.rx_bytes} B, tx ${i.tx_bytes} B")
+                }
+            }
+        },
+        .Processes(r) => lines.push("processes: ${r.processes.len()} process(es)"),
+        .Gpus(r) => {
+            lines.push("gpus: ${r.gpus.len()} gpu(s)")
+            for g in r.gpus {
+                let load = match g.load {
+                    .Some(.Ratio(x)) => "${(x * 100.0).to_u64()}%",
+                    .Some(.BusyNs(_)) => "busy-time counter",
+                    .None => "-",
+                }
+                lines.push("  ${g.name}: load ${load}")
+            }
+        },
+        .Sensors(r) => {
+            let battery = if r.battery is .Some(b) { "${(b.ratio * 100.0).to_u64()}%" } else { "none" }
+            lines.push("sensors: ${r.temperatures.len()} temperature(s), battery ${battery}")
+            for t in r.temperatures {
+                lines.push("  ${t.label}: ${t.celsius} C")
+            }
+        },
+    }
+}
+
+/// One round as text: every metric in order, with rates against `prev`.
+fn render(prev: Option<Vec<rv.core.Update>>, next: Vec<rv.core.Update>) -> str {
+    let lines = Vec.new<str>()
+    let prev_view: Option<[rv.core.Update]> = if prev is .Some(p) { .Some(p.view_of()) } else { .None }
+    for i in 0..next.len() {
+        describe(prev_view, i, next[i], mut lines)
+    }
+    std.text.join(lines, "\n")
+}
+
+fn write_out(text: str) -> u8 needs { std.sys.Stdio } {
+    try { let _ = std.sys.Stdio.write_out_or_broken_pipe(text)?; 0 } catch {
+        e => { std.sys.Stdio.eprintln("rv.probe: cannot write output: $e"); 1 },
+    }
+}
+
+pub fn exec_words(words: Vec<str>) -> u8
+    needs { rv.core.Cpu, rv.core.Memory, rv.core.Disk, rv.core.Volumes, rv.core.Net, rv.core.Processes, rv.core.Gpus, rv.core.Sensors, std.sys.Clock, std.sys.Stdio }
+{
+    let c: Cli = try { cli.parse_versioned<Cli>("rv.probe", VERSION, words)? } catch {
+        u => return match u.kind {
+            .Version | .Help { .. } | .Completion { .. } => write_out(u.message),
+            .Error { .. } => { let code = u.code; std.sys.Stdio.eprintln(cli.show(move u)); code },
+        },
+    }
+    if c.once {
+        let first = read_all()
+        std.sys.Clock.sleep(std.time.millis(GAP_MS.to_i64()))
+        let second = read_all()
+        let text = if c.json { std.json.encode(second) } else { render(.Some(first), second) }
+        text.push("\n")
+        return write_out(text)
+    }
+    let prev: Option<Vec<rv.core.Update>> = .None
+    loop {
+        let round = read_all()
+        let text = if c.json { std.json.encode(round) } else { render(prev, round) }
+        text.push("\n")
+        let code = write_out(text)
+        if code != 0 { return code }
+        prev = .Some(round)
+        std.sys.Clock.sleep(std.time.millis(LOOP_MS.to_i64()))
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host, rv.cpu.Live, rv.memory.Live, rv.disk.Live, rv.disk.volumes.Live,
+        rv.network.Live, rv.processes.Live, rv.gpu.Live, rv.sensors.Live,
+    } {
+        std.sys.Process.ignore_sigpipe()
+        exec_words(std.os.args())
+    }
+}

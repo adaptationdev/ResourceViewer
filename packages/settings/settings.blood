@@ -1,0 +1,34 @@
+namespace rv.settings
+
+/// Dark or light theme.
+@derive(Copy, Eq, Show)
+pub enum Theme { Dark, Light }
+
+/// Persisted user settings. The defaults are the values a fresh install runs with.
+@derive(Copy, Eq, Show)
+pub struct Settings {
+    pub theme: Theme = .Dark
+    /// Fast-lane interval: 500 ms, 1 s, 2 s or 5 s.
+    pub fast_ms: u64 = 1000
+    /// Chart range: 1, 5 or 10 minutes.
+    pub chart_minutes: u64 = 1
+    /// Show network rates in bits instead of bytes.
+    pub network_bits: bool = false
+    pub reduced_motion: bool = false
+}
+
+/// The values a fresh install runs with.
+pub fn defaults() -> Settings { Settings {} }
+
+/// Reads the settings file. The F00 stub never reads: it answers the defaults.
+/// F12 loads the real JSON, treats a missing file as defaults, renames a damaged
+/// file to `.bad` and clamps out-of-range values.
+pub fn load(path: str) -> Settings { defaults() }
+
+/// Writes the settings file. The F00 stub writes nothing. F12 saves atomically:
+/// a temporary file in the same folder, then a rename.
+pub fn save(path: str, s: Settings) { }
+
+/// Clamps out-of-range values. The F00 stub accepts everything; F12 implements
+/// the real ranges.
+pub fn validate(s: Settings) -> Settings { s }

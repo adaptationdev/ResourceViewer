@@ -1,0 +1,7 @@
+/// `rv.settings`: user settings kept between runs. F00 ships the signatures with
+/// stub bodies; F12 (docs/plan/features/F12-settings.md) owns the implementation.
+Package {
+    name: "rv.settings"
+    version: "0.1.0"
+    caps: []
+}

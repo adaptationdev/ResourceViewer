@@ -4,7 +4,7 @@
 Package {
     name: "rv.processes"
     version: "0.1.0"
-    caps: [.Fs, .Process]
+    caps: [.Fs]
     deps: [Dep { name: "rv.core" }]
     ffi: Ffi { symbols: [] }
 }

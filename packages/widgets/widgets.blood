@@ -1,0 +1,54 @@
+namespace rv.widgets
+
+/// The three states a metric tile can render without a value. The value state is
+/// drawn by the caller's own widgets.
+@derive(Copy, Eq, Show)
+pub enum MetricState {
+    Loading
+    Unavailable { reason: rv.core.CollectError }
+    Stale
+}
+
+/// Line chart of up to 240 points; `None` in the series draws a gap.
+/// F00 placeholder; F07 draws it on `v.canvas` with a fixed or automatic scale.
+pub fn line_chart<Msg>(mut v: ui.View<Msg>, key: str, data: [Option<f32>]) {
+    v.text(key, "chart stub: ${data.len()} points", ui.StyleId.none())
+}
+
+/// Small chart without labels. F00 placeholder; F07 implements it.
+pub fn spark<Msg>(mut v: ui.View<Msg>, key: str, data: [Option<f32>]) {
+    v.text(key, "spark stub: ${data.len()} points", ui.StyleId.none())
+}
+
+/// Title, main value, secondary text. F00 placeholder; F07 implements it.
+pub fn stat<Msg>(mut v: ui.View<Msg>, key: str, title: str, value: str, secondary: str) {
+    v.text(key, "${title}: ${value} (${secondary})", ui.StyleId.none())
+}
+
+/// Ratio bar with warning and danger limits. F00 placeholder; F07 implements it.
+pub fn usage_bar<Msg>(mut v: ui.View<Msg>, key: str, ratio: f32) {
+    v.text(key, "usage stub: ${format_percent(ratio)}", ui.StyleId.none())
+}
+
+/// Loading, unavailable or stale, drawn the same way everywhere.
+/// F00 placeholder; F07 implements the real tile.
+pub fn metric_state<Msg>(mut v: ui.View<Msg>, key: str, state: MetricState) {
+    let label = match state {
+        .Loading => "loading"
+        .Unavailable { reason } => "not available: $reason"
+        .Stale => "stale"
+    }
+    v.text(key, label, ui.StyleId.none())
+}
+
+/// Bytes as text. F00 placeholder; F07 formats KiB/MiB/GiB with one decimal.
+pub fn format_bytes(bytes: u64) -> str { "${bytes} B" }
+
+/// Bytes per second as text. F00 placeholder; F07 formats it like `format_bytes`.
+pub fn format_bytes_per_second(bytes_per_second: f64) -> str { "${bytes_per_second} B/s" }
+
+/// A 0..1 ratio as a percentage.
+pub fn format_percent(ratio: f32) -> str { "${(ratio * 100.0).to_u64()}%" }
+
+/// A duration in seconds as text. F00 placeholder; F07 formats h/m/s.
+pub fn format_duration(total_seconds: u64) -> str { "${total_seconds} s" }

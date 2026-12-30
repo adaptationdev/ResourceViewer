@@ -1,0 +1,39 @@
+namespace rv.probe
+
+test "render pairs readings with the previous round" {
+    let first = Vec.new<rv.core.Update>()
+    first.push(.Cpu(rv.core.CpuReading { taken_ns: 0, cores: [rv.core.CoreTicks { busy: 10, total: 100 }] }))
+    first.push(.Failed { metric: .Memory, error: .Unsupported })
+
+    let second = Vec.new<rv.core.Update>()
+    second.push(.Cpu(rv.core.CpuReading { taken_ns: 1_000_000_000, cores: [rv.core.CoreTicks { busy: 60, total: 200 }] }))
+    second.push(.Failed { metric: .Memory, error: .Unsupported })
+
+    let text = render(.Some(first), second)
+    assert text.contains("cpu: 1 core(s)")
+    assert text.contains("busy: 50%")
+    assert text.contains("memory: not available (Unsupported)")
+}
+
+test "a shorter previous round is read safely" {
+    let first = Vec.new<rv.core.Update>()
+    first.push(.Net(rv.core.NetReading { taken_ns: 0, interfaces: [rv.core.NetCounters { name: "lo", rx_bytes: 5, tx_bytes: 5 }] }))
+
+    let second = Vec.new<rv.core.Update>()
+    second.push(.Net(rv.core.NetReading { taken_ns: 1_000_000_000, interfaces: [rv.core.NetCounters { name: "lo", rx_bytes: 15, tx_bytes: 25 }] }))
+    second.push(.Disk(rv.core.DiskReading { devices: [rv.core.DiskCounters { name: "sda", read_bytes: 1, write_bytes: 2 }] }))
+
+    let text = render(.Some(first), second)
+    assert text.contains("rx 10")
+    assert text.contains("disk: 1 device(s)")
+}
+
+test "read_all reports every metric under the F00 stubs" {
+    provide { std.sys.Fs.Empty, rv.cpu.Live, rv.memory.Live, rv.disk.Live, rv.disk.volumes.Live, rv.network.Live, rv.processes.Live, rv.gpu.Live, rv.sensors.Live } {
+        let out = read_all()
+        assert out.len() == 8
+        let text = render(.None, out)
+        assert text.contains("cpu: not available")
+        assert text.contains("sensors: not available")
+    }
+}

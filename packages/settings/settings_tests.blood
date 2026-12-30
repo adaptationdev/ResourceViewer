@@ -1,0 +1,8 @@
+namespace rv.settings
+
+test "a missing file means defaults" {
+    assert load("no-such-file.json") == defaults()
+    let d = defaults()
+    assert d.theme is .Dark
+    assert d.fast_ms == 1000
+}
