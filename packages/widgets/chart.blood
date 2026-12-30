@@ -1,0 +1,291 @@
+/// Line chart and spark. Lines go through `v.canvas`. The area under the first series
+/// is a triangle mesh on `v.tris`, because one canvas holds only 128 triangles.
+/// Each series is its own canvas so a 240-point line stays inside the 256-stroke cap
+/// and `Ctx.dropped` stays zero. `None` and non-finite samples are gaps: the line
+/// breaks instead of dropping to zero.
+///
+/// Pass every chart the full ordered history, oldest first. The charts reduce it themselves
+/// and keep every gap and peak. `rv.sampler.History.downsample(h, max)` with a smaller `max`
+/// than the history can drop a lone `None`, which would hide the gap for good, so call it as
+/// `History.downsample(h, History.len(h))`: that returns every point.
+namespace rv.widgets
+
+/// Default plot sizes, in points. Axis labels and readouts take extra room beside the plot.
+pub const LINE_W: f32 = 520.0
+pub const LINE_H: f32 = 148.0
+pub const SPARK_W: f32 = 112.0
+pub const SPARK_H: f32 = 32.0
+
+priv const PAD: f32 = 2.0
+/// A gap is never narrower than this, or one missing sample in 600 would be hidden by the
+/// line's own width.
+priv const MIN_GAP: f32 = 4.0
+/// Shortest dash period of the second series, and how much of it is drawn.
+priv const DASH: f32 = 11.0
+priv const DASH_DUTY: f32 = 0.55
+/// Strokes one dashed series may use, below the 256 a canvas holds.
+priv const DASH_STROKES: u64 = 250
+
+/// One piece of a series, in plot points. `lone` is a single sample between two gaps.
+/// Nothing may be drawn left of `clip_l` or right of `clip_r`, where the gaps begin.
+@derive(Copy)
+priv struct Piece { x0: f32, y0: f32, x1: f32, y1: f32, lone: bool, clip_l: f32, clip_r: f32 }
+
+priv fn plot_dim(v: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(v) && v >= 8.0 { v } else { fallback }
+}
+
+/// Horizontal place of sample `at` in a history of `total` samples.
+pub fn plot_x(at: u64, total: u64, w: f32) -> f32 {
+    let inner = if w > PAD * 2.0 { w - PAD * 2.0 } else { 0.0 }
+    if total <= 1 { return PAD + inner * 0.5 }
+    PAD + (at.to_f32() / (total - 1).to_f32()) * inner
+}
+
+priv fn plot_y(v: f32, axis: Axis, h: f32) -> f32 {
+    let inner = if h > PAD * 2.0 { h - PAD * 2.0 } else { 0.0 }
+    let span = axis.hi - axis.lo
+    let t = if span > 0.0 && std.f32.is_finite(span) { (v - axis.lo) / span } else { 0.5 }
+    let c = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+    PAD + (1.0 - c) * inner
+}
+
+/// The newest sample as text. A missing newest sample is "no data", not the last known value.
+priv fn sample_label(prefix: str, data: [Option<f32>]) -> str {
+    let n = data.len()
+    if n > 0 && data[n - 1] is .Some(v) && std.f32.is_finite(v) { return "${prefix} ${format_sample(v)}" }
+    if prefix == "now" { "no data" } else { "${prefix} no data" }
+}
+
+/// Turns points into pieces. Each point gives at most one piece: the line that ends at it,
+/// or a dot when it has no neighbour on either side. `shift` moves a series that is shorter
+/// than the chart's `total` to the right, so the newest samples of both series line up.
+priv fn pieces(points: [PlotPoint], total: u64, shift: u64, axis: Axis, w: f32, h: f32) -> Vec<Piece> {
+    let n = points.len()
+    let out = Vec.with_capacity<Piece>(n)
+    let start: u64 = 0
+    while start < n {
+        let end = start + 1
+        while end < n && points[end].joined { end += 1 }
+        let xs = plot_x(points[start].at + shift, total, w)
+        let xe = plot_x(points[end - 1].at + shift, total, w)
+        let clip_l: f32 = 0.0
+        let clip_r = w
+        if start > 0 {
+            let mid = (plot_x(points[start - 1].at + shift, total, w) + xs) * 0.5
+            clip_l = std.num.max<f32>(xs - 1.0, mid + MIN_GAP * 0.5)
+        }
+        if end < n {
+            let mid = (xe + plot_x(points[end].at + shift, total, w)) * 0.5
+            clip_r = std.num.min<f32>(xe + 1.0, mid - MIN_GAP * 0.5)
+        }
+        // Samples alone between gaps this close leave no room for both: keep the sample.
+        if clip_r - clip_l < 2.0 { clip_l = (xs + xe) * 0.5 - 1.0; clip_r = clip_l + 2.0 }
+        if end - start == 1 {
+            let y = plot_y(points[start].value, axis, h)
+            out.push(Piece { x0: xs, y0: y, x1: xs, y1: y, lone: true, clip_l, clip_r })
+        }
+        for i in start + 1..end {
+            out.push(Piece {
+                x0: plot_x(points[i - 1].at + shift, total, w)
+                y0: plot_y(points[i - 1].value, axis, h)
+                x1: plot_x(points[i].at + shift, total, w)
+                y1: plot_y(points[i].value, axis, h)
+                lone: false
+                clip_l
+                clip_r
+            })
+        }
+        start = end
+    }
+    out
+}
+
+priv fn along(a: ui.canvas.Pt, b: ui.canvas.Pt, t: f32) -> ui.canvas.Pt {
+    let k = ui.clamp01(t)
+    ui.canvas.Pt.new(a.x + (b.x - a.x) * k, a.y + (b.y - a.y) * k)
+}
+
+/// A dash period that keeps the whole line inside `DASH_STROKES`: every piece costs up to
+/// one stroke and every dash up to one more.
+priv fn dash_period(line: [Piece]) -> f32 {
+    let len: f32 = 0.0
+    for p in line { len += ui.canvas.Pt.dist(ui.canvas.Pt.new(p.x0, p.y0), ui.canvas.Pt.new(p.x1, p.y1)) }
+    let room = if line.len() + 10 < DASH_STROKES { DASH_STROKES - line.len() } else { 10 }
+    std.num.max<f32>(DASH, len / room.to_f32())
+}
+
+/// Moves an edge to an odd sixteenth of a point. Two triangles share each vertical edge of
+/// the fill, and the renderer leaves a one-pixel hole when that edge falls exactly on the
+/// centre of a pixel. At every usual scale (100% to 200%) an odd sixteenth never does.
+priv fn off_centre(x: f32) -> f32 { (std.f32.floor(x * 8.0) + 0.5) / 8.0 }
+
+/// Draws one series of a `total`-sample history. `dashed` marks the second series so the two
+/// lines are not distinguished by colour alone; the readout text names each value as well.
+pub fn paint_series(mut c: ui.canvas.Ctx, points: [PlotPoint], total: u64, shift: u64, axis: Axis, w: f32, h: f32, ink: ui.Color, dashed: bool) {
+    let st = ui.canvas.StrokeStyle { width: if dashed { 1.75 } else { 2.0 }, ink, caps: ui.CAP_ROUND }
+    let line = pieces(points, total, shift, axis, w, h)
+    let period = if dashed { dash_period(line) } else { 0.0 }
+    // Distance along the line since the last dash began. The engine restarts its own dash
+    // on every stroke, which would make a line of short strokes look solid.
+    let run: f32 = 0.0
+    for p in line {
+        c.set_clip(ui.Rect.new(p.clip_l, 0.0, p.clip_r - p.clip_l, h))
+        if p.lone {
+            let dot = ui.canvas.StrokeStyle { width: 3.0, ..st }
+            c.line(ui.canvas.Pt.new(p.x0 - 0.25, p.y0), ui.canvas.Pt.new(p.x0 + 0.25, p.y0), dot)
+            continue
+        }
+        let a = ui.canvas.Pt.new(p.x0, p.y0)
+        let b = ui.canvas.Pt.new(p.x1, p.y1)
+        if !dashed { c.line(a, b, st); continue }
+        let len = ui.canvas.Pt.dist(a, b)
+        let at: f32 = 0.0
+        while at < len {
+            let on = period * DASH_DUTY
+            let phase_end = if run < on { on } else { period }
+            // Snap instead of drawing a sliver when rounding stops just short of a phase's end.
+            if phase_end - run < 0.05 { run = if run < on { on } else { 0.0 }; continue }
+            let to = at + std.num.min<f32>(phase_end - run, len - at)
+            if !(to > at) { break }
+            if run < on { c.line(along(a, b, at / len), along(a, b, to / len), st) }
+            run += to - at
+            at = to
+        }
+    }
+    c.clear_clip()
+}
+
+priv fn paint_grid(mut c: ui.canvas.Ctx, w: f32, h: f32, ink: ui.Color) {
+    let st = ui.canvas.StrokeStyle { width: 1.0, ink }
+    for y in [PAD, h * 0.5, h - PAD] {
+        c.line(ui.canvas.Pt.new(PAD, y), ui.canvas.Pt.new(w - PAD, y), st)
+    }
+}
+
+/// The area under a series. Edges shared by two triangles are sharp, so the translucent
+/// fill has no seams. A piece is cut where a gap begins, like its line.
+priv fn area_tris(points: [PlotPoint], total: u64, shift: u64, axis: Axis, w: f32, h: f32, ink: ui.Color) -> Vec<ui.engine.TriInst> {
+    let tris = Vec.with_capacity<ui.engine.TriInst>(points.len() * 2)
+    let base = plot_y(if axis.lo > 0.0 { axis.lo } else if axis.hi < 0.0 { axis.hi } else { 0.0 }, axis, h)
+    let first = ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_CA
+    let second = ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC
+    for p in pieces(points, total, shift, axis, w, h) {
+        let x0 = off_centre(std.num.max<f32>(p.x0, p.clip_l))
+        let x1 = off_centre(std.num.min<f32>(p.x1, p.clip_r))
+        if p.lone || !(x1 > x0) { continue }
+        let slope = (p.y1 - p.y0) / (p.x1 - p.x0)
+        let y0 = p.y0 + slope * (x0 - p.x0)
+        let y1 = p.y0 + slope * (x1 - p.x0)
+        tris.push(ui.engine.tri_solid(x0, base, x0, y0, x1, y1, ink, 1.0, ui.engine.NO_CLIP, first))
+        tris.push(ui.engine.tri_solid(x0, base, x1, y1, x1, base, ink, 1.0, ui.engine.NO_CLIP, second))
+    }
+    tris
+}
+
+/// A short sample of a line, so a readout can be matched to its series.
+priv fn line_key<Msg>(mut v: ui.View<Msg>, key: str, ink: ui.Color, dashed: bool) {
+    v.canvas(key, ui.Size { w: 18.0, h: 14.0 }) { mut c, _time =>
+        let st = ui.canvas.StrokeStyle { width: 2.0, ink, caps: ui.CAP_ROUND }
+        if dashed {
+            c.line(ui.canvas.Pt.new(2.0, 7.0), ui.canvas.Pt.new(6.0, 7.0), st)
+            c.line(ui.canvas.Pt.new(12.0, 7.0), ui.canvas.Pt.new(16.0, 7.0), st)
+        } else {
+            c.line(ui.canvas.Pt.new(2.0, 7.0), ui.canvas.Pt.new(16.0, 7.0), st)
+        }
+    }
+    v.decorative()
+}
+
+/// Line chart of up to 240 points. `None` draws a gap. The simple call uses an automatic
+/// scale that snaps to the data, one series, and the dark theme.
+/// Thread the returned axis back in through `line_chart_with` so the scale can shrink slowly.
+pub fn line_chart<Msg>(mut v: ui.View<Msg>, key: str, data: [Option<f32>], width: f32 = LINE_W, height: f32 = LINE_H) -> Axis {
+    line_chart_with(mut v, key, data, [], .Auto { axis: Axis { lo: 0.0, hi: 0.0 } }, true, width, height)
+}
+
+/// Line chart with an optional second series, a fixed or automatic scale, and a theme.
+/// `width` and `height` are the size of the plot itself; the limits are written to its left,
+/// the highest at the top. Both series share one time axis that ends at their newest samples.
+/// Returns the axis that was drawn. Store it and pass it back as `ChartScale.Auto { axis }`
+/// on the next frame: the scale grows at once and shrinks one round step at a time.
+pub fn line_chart_with<Msg>(mut v: ui.View<Msg>, key: str, data: [Option<f32>], second: [Option<f32>], scale: ChartScale, dark: bool, width: f32 = LINE_W, height: f32 = LINE_H) -> Axis {
+    let w = plot_dim(width, LINE_W)
+    let h = plot_dim(height, LINE_H)
+    let axis = next_axis(data, second, scale)
+    let total = if data.len() > second.len() { data.len() } else { second.len() }
+    let shift = total - data.len()
+    let shift2 = total - second.len()
+    let primary = reduce_series(data, CHART_POINTS)
+    let secondary = reduce_series(second, SECOND_POINTS)
+    let p = palette(dark)
+    let grid = p.subtle.with_alpha(0.40)
+    let value_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_TABULAR_MONO), color: .Some(p.text) })
+    let axis_font = ui.Font.sized(11.0, ui.FACE_TABULAR_MONO)
+    let axis_st = v.style(ui.Style { font: axis_font, color: .Some(p.muted) })
+    let now = sample_label("now", data)
+    let also = sample_label("second", second)
+    let show_second = second.len() > 0
+    let tris = area_tris(primary, total, shift, axis, w, h, p.fill)
+    let lo_label = format_sample(axis.lo)
+    let hi_label = format_sample(axis.hi)
+    // Whole points, so the plot starts on one: see `off_centre`.
+    let gutter = std.f32.ceil(std.num.max<f32>(v.measure_text(lo_label, axis_font), v.measure_text(hi_label, axis_font)))
+    v.col(key, ui.Box { gap: 6.0 }) { mut v =>
+        v.row("readout", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            if show_second { line_key(mut v, "key", p.accent, false) }
+            v.text("now", now, value_st)
+            if show_second {
+                line_key(mut v, "key2", p.second, true)
+                v.text("second", also, value_st)
+            }
+        }
+        v.row("body", ui.Box { gap: 6.0 }) { mut v =>
+            v.col("axis", ui.Box { w: .Fixed(gutter), h: .Fixed(h), align: .End, justify: .SpaceBetween }) { mut v =>
+                v.text("hi", hi_label, axis_st)
+                v.text("lo", lo_label, axis_st)
+            }
+            v.stack("plot", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+                v.tris(tris)
+                v.canvas("line", ui.Size { w, h }) { mut c, _time =>
+                    paint_grid(mut c, w, h, grid)
+                    paint_series(mut c, primary, total, shift, axis, w, h, p.accent, false)
+                }
+                if show_second {
+                    v.canvas("line2", ui.Size { w, h }) { mut c, _time =>
+                        paint_series(mut c, secondary, total, shift2, axis, w, h, p.second, true)
+                    }
+                }
+            }
+        }
+    }
+    axis
+}
+
+/// Small chart without axis labels. The current value is still written beside it.
+pub fn spark<Msg>(mut v: ui.View<Msg>, key: str, data: [Option<f32>], width: f32 = SPARK_W, height: f32 = SPARK_H) -> Axis {
+    spark_with(mut v, key, data, true, width, height)
+}
+
+/// Spark. `dark` selects the palette. Returns the automatic axis used for this frame.
+pub fn spark_with<Msg>(mut v: ui.View<Msg>, key: str, data: [Option<f32>], dark: bool, width: f32 = SPARK_W, height: f32 = SPARK_H) -> Axis {
+    let w = plot_dim(width, SPARK_W)
+    let h = plot_dim(height, SPARK_H)
+    let axis = next_axis(data, [], .Auto { axis: Axis { lo: 0.0, hi: 0.0 } })
+    let total = data.len()
+    let primary = reduce_series(data, CHART_POINTS)
+    let p = palette(dark)
+    let value_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_TABULAR_MONO), color: .Some(p.text) })
+    let now = sample_label("now", data)
+    let tris = area_tris(primary, total, 0, axis, w, h, p.fill)
+    v.row(key, ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        v.stack("plot", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+            v.tris(tris)
+            v.canvas("line", ui.Size { w, h }) { mut c, _time =>
+                paint_series(mut c, primary, total, 0, axis, w, h, p.accent, false)
+            }
+        }
+        v.text("now", now, value_st)
+    }
+    axis
+}

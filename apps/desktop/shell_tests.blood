@@ -53,8 +53,195 @@ test "every sidebar entry shows its stub page" {
     let sh = ui.FakeShell {}
     let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
     for i in 0..9u64 {
-        let id = ui.key("root").child("sidebar").child("nav${i}")
+        let id = nav_id(i)
         let at = w.slab.shown.find(id) ?? 999999
         assert at < w.slab.shown.presented.len()
     }
+}
+
+test "ctrl and cmd digits change the page and show focus" {
+    let app = State.new()
+    let w = ui.Scene.new<Msg>(1000.0, 640.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+    for i in 0..9u64 {
+        let ch = 49u32 + i.to_u32()
+        w.input_with(mut app, .Key { key: .Char { ch }, mods: ui.Mods { ctrl: true } }, draw, on_harness)
+        assert app.page == page_at(i)
+        assert w.focused() == nav_id(i)
+        assert w.focus_visible()
+    }
+    w.input_with(mut app, .Key { key: .Char { ch: 52u32 }, mods: ui.Mods { cmd: true } }, draw, on_harness)
+    assert app.page is .Disk
+    assert w.focused() == nav_id(3)
+    assert w.focus_visible()
+}
+
+test "tab shows keyboard focus" {
+    let app = State.new()
+    let w = ui.Scene.new<Msg>(1000.0, 640.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut app, .Key { key: .Tab }, draw, on_harness)
+    assert w.focus_visible()
+    assert !w.focused().is_none()
+}
+
+test "the theme toggles and the window stays at least 800 by 560" {
+    let app = State.new()
+    assert app.dark
+    let w = ui.Scene.new<Msg>(800.0, 560.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+    ui.dispatch_with(mut w, mut app, .ToggleTheme, draw, on_harness)
+    assert !app.dark
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+    let theme = ui.key("root").child("sidebar").child("theme").child(rv.widgets.ACTION)
+    assert w.a11y.speak(theme).contains("Dark theme")
+    let spec = window_spec(false)
+    assert ui.app.theme_eq(spec.theme, .Light)
+    match spec.kind {
+        .Standard { min, .. } => match min {
+            .Some(sz) => { assert sz.w == MIN_W && sz.h == MIN_H }
+            .None => assert false
+        }
+        _ => assert false
+    }
+}
+
+test "a quiet metric changes the visible state only when it becomes stale" {
+    let second = 1_000_000_000u64
+    let store = rv.sampler.Store.new()
+    let empty = metric_states(store)
+    rv.sampler.Store.apply(mut store, .Failed { metric: .Gpus, error: .Unsupported }, 10 * second)
+    let failed = metric_states(store)
+    assert failed != empty
+    rv.sampler.Store.apply(mut store, .Cpu(rv.core.CpuReading { taken_ns: 10 * second }), 10 * second)
+    let ready = metric_states(store)
+    assert ready != failed
+    rv.sampler.Store.tick(mut store, 11 * second)
+    assert metric_states(store) == ready
+    rv.sampler.Store.tick(mut store, 20 * second)
+    assert metric_states(store) != ready
+    let stale = metric_states(store)
+    rv.sampler.Store.tick(mut store, 21 * second)
+    assert metric_states(store) == stale
+}
+
+test "the switch works from the keyboard and the selected entry says so" {
+    let app = State.new()
+    let w = ui.Scene.new<Msg>(1000.0, 640.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+    assert w.a11y.speak(nav_id(0)).contains("selected")
+    assert !w.a11y.speak(nav_id(1)).contains("selected")
+    let theme = ui.key("root").child("sidebar").child("theme").child(rv.widgets.ACTION)
+    for _ in 0..10u64 { w.input_with(mut app, .Key { key: .Tab }, draw, on_harness) }
+    assert w.focused() == theme
+    assert w.focus_visible()
+    w.input_with(mut app, .Key { key: .Space }, draw, on_harness)
+    assert !app.dark
+}
+
+test "the list starts right under the title at any height" {
+    let app = State.new()
+    let tops: Vec<f32> = []
+    for h in [560.0f32, 1200.0f32] {
+        let w = ui.Scene.new<Msg>(1000.0, h)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+        let at = w.slab.shown.find(nav_id(0)) ?? 999999
+        assert at < w.slab.shown.presented.len()
+        tops.push(w.slab.shown.presented[at].y)
+    }
+    assert tops[0] == tops[1]
+    assert tops[0] < 60.0
+}
+
+/// A made-up series: a gap, a spike, and a last sample of 0.5.
+fn series_600() -> Vec<Option<f32>> {
+    let data = Vec.with_capacity<Option<f32>>(600)
+    for i in 0..600u64 {
+        if i == 200 {
+            data.push(.None)
+        } else if i == 100 {
+            data.push(.Some(40.0))
+        } else if i == 599 {
+            data.push(.Some(0.5))
+        } else {
+            data.push(.Some(0.2))
+        }
+    }
+    data
+}
+
+fn flat_600(v: f32) -> Vec<Option<f32>> {
+    let data = Vec.with_capacity<Option<f32>>(600)
+    let i: u64 = 0
+    while i < 600 {
+        data.push(.Some(v))
+        i = i + 1
+    }
+    data
+}
+
+@derive(Copy)
+enum GalleryMsg { Nop }
+
+@derive(Copy)
+struct Gallery {}
+
+fn gallery_draw(_g: Gallery, mut v: ui.View<GalleryMsg>) {
+    let full = series_600()
+    let second = flat_600(1.0)
+    let spark = [Option<f32>.Some(0.2), Option<f32>.Some(0.5)]
+    v.col("root", ui.Box { gap: 12.0, pad: ui.Insets.all(16.0) }) { mut v =>
+        let _ = rv.widgets.line_chart_with(mut v, "full", full, second, .Auto { axis: rv.widgets.Axis { lo: 0.0, hi: 0.0 } }, true)
+        let _ = rv.widgets.line_chart(mut v, "empty", [])
+        let _ = rv.widgets.spark(mut v, "spark", spark, 200.0, 40.0)
+        rv.widgets.metric_state(mut v, "loading", .Loading)
+        rv.widgets.metric_state(mut v, "denied", .Unavailable { reason: rv.core.CollectError.Denied })
+        rv.widgets.metric_state(mut v, "stale", .Stale)
+        rv.widgets.stat(mut v, "stat", rv.widgets.StatCard { title: "Load", value: "34%", secondary: "steady" })
+        rv.widgets.usage_bar(mut v, "use", 0.5)
+    }
+}
+
+fn canvas_drops(w: ui.Scene<GalleryMsg>) -> u32 {
+    let n = 0u32
+    for i in 0..w.slab.v.decl.canvases.len() {
+        n = n + w.slab.v.decl.canvases[i].dropped
+    }
+    n
+}
+
+test "fake shell draws a full chart, an empty chart and all four states" {
+    let g = Gallery {}
+    let w = ui.Scene.new<GalleryMsg>(900.0, 1400.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(g, mut sh, ui.OutlineText {}, gallery_draw)
+    let root = ui.key("root")
+    let now = w.a11y.speak(root.child("full").child("readout").child("now"))
+    let second = w.a11y.speak(root.child("full").child("readout").child("second"))
+    let empty = w.a11y.speak(root.child("empty").child("readout").child("now"))
+    let spark = w.a11y.speak(root.child("spark").child("now"))
+    let loading = w.a11y.speak(root.child("loading").child("label"))
+    let denied_title = w.a11y.speak(root.child("denied").child("content").child("title"))
+    let denied_body = w.a11y.speak(root.child("denied").child("content").child("message"))
+    let stale = w.a11y.speak(root.child("stale").child("content").child("title"))
+    let value = w.a11y.speak(root.child("stat").child("value"))
+    let bar = w.a11y.speak(root.child("use").child("value"))
+    assert now.contains("now 0.5")
+    assert second.contains("second 1.0")
+    assert empty.contains("no data")
+    assert spark.contains("now 0.5")
+    assert loading.contains("Loading")
+    assert denied_title.contains("Not available")
+    assert denied_body.contains("Denied")
+    assert stale.contains("Stale")
+    assert value.contains("34%")
+    assert bar.contains("50%")
+    assert bar.contains("ok")
+    assert canvas_drops(w) == 0
+    assert w.slab.v.decl.canvases.len() >= 3
 }

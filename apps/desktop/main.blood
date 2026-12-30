@@ -1,7 +1,10 @@
-/// The Resource Viewer window. F00 opens the shell with stub views and provides
-/// every `Live` layer here so later features never edit this wiring;
-/// F07 (docs/plan/features/F07-ui-shell.md) owns the live main loop from here on.
+/// The Resource Viewer window. Collectors run on sampler lanes; this thread
+/// drains their channel into `Store` and redraws only when an update arrived or a
+/// metric became stale.
 namespace rv.desktop
+
+/// Longest time between two drains of the sampler channel.
+const DRAIN_MS: u64 = 100
 
 /// `Runner.next` hands the draw callback the window id; the shell draws the
 /// same tree for the one window it manages.
@@ -9,25 +12,56 @@ fn draw_window(_id: ui.app.Main, s: State, mut v: ui.View<Msg>) {
     draw(s, mut v)
 }
 
-fn shell(_s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
-    sh.window(ui.app.MAIN, "Resource Viewer", 1000.0, 640.0)
+fn shell(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    sh.window_with(ui.app.MAIN, "Resource Viewer", window_spec(s.dark))
 }
 
 pub fn main() -> u8 {
     provide {
-        ui.WindowHost, std.sys.SystemFs, std.sys.SystemStdio,
+        ui.WindowHost, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.tasks.PoolTasks,
         rv.cpu.Live, rv.memory.Live, rv.disk.Live, rv.disk.volumes.Live,
         rv.network.Live, rv.processes.Live, rv.processes.control.Live, rv.gpu.Live, rv.sensors.Live,
     } {
         let r = ui.app.Runner.open<ui.app.Main, Msg>()
         if r.open_error_count() > 0 {
-            std.sys.Stdio.eprintln("rv.desktop: the window could not open")
+            let n = r.open_error_count()
+            std.sys.Stdio.eprintln("rv.desktop: the window could not open (${n} open error(s)). A display is required. Exiting.")
             r.close()
             return 2
         }
+        // `next` returns at least this often, so the channel is drained between input events.
+        // `Shell.every` would do the same, but each of its messages redraws the window.
+        r.set_idle_wait_ms(DRAIN_MS)
+        let ch = std.sync.Channel.new<rv.core.Update>(rv.sampler.UPDATE_CHANNEL_CAP)
+        let stop = std.sync.Atomic.new(false)
         let s = State.new()
-        while r.next(mut s, shell, draw_window, on) { () }
-        r.close()
+        scope {
+            let task = fork {
+                let sink = ch.sink()
+                rv.sampler.run_lanes(rv.sampler.Config {}, move sink, stop)
+            }
+            while r.next(mut s, shell, draw_window, on) {
+                let before = metric_states(s.store)
+                let now_ns = r.now_ns()
+                rv.sampler.Store.tick(mut s.store, now_ns)
+                // A quiet metric turns stale without any update.
+                let changed = metric_states(s.store) != before
+                while true {
+                    match ch.try_recv() {
+                        .Ok(update) => {
+                            rv.sampler.Store.apply(mut s.store, update, now_ns)
+                            changed = true
+                        }
+                        .Err(_) => break,
+                    }
+                }
+                if changed { r.invalidate(ui.app.MAIN) }
+            }
+            r.close()
+            stop.store(true, .Release)
+            std.tasks.Task.join_ok(move task)
+        }
+        std.sync.Channel.release(move ch)
         0
     }
 }

@@ -1,0 +1,187 @@
+/// Automatic chart scales and the reduction from a long history to 240 points.
+/// Scales use the 1-2-5 sequence. They grow to fit in one step and shrink by
+/// one step, so a spike stays visible while a quiet stretch eases back.
+namespace rv.widgets
+
+/// Inclusive axis. `hi == lo` means "no scale yet" when both are zero.
+@derive(Copy, Show)
+pub struct Axis { pub lo: f32, pub hi: f32 }
+
+/// Raw finite extent of one or two series.
+@derive(Copy, Show)
+pub struct Bounds { pub lo: f32, pub hi: f32 }
+
+/// Fixed limits, or an automatic scale that remembers `axis` from the last frame.
+/// Pass `Axis { lo: 0.0, hi: 0.0 }` the first time.
+@derive(Copy, Show)
+pub enum ChartScale {
+    Auto { pub axis: Axis }
+    Fixed { pub lo: f32, pub hi: f32 }
+}
+
+/// Most points a series draws. Each point is at most one stroke, and a canvas holds 256.
+pub const CHART_POINTS: u64 = 240
+
+/// Most points of a dashed second series, whose dashes need strokes of their own.
+pub const SECOND_POINTS: u64 = 160
+
+/// Smallest 1-2-5 number that is at least `x`. Non-positive input yields 1.
+pub fn nice_ceil(x: f32) -> f32 {
+    if !std.f32.is_finite(x) || !(x > 0.0) { return 1.0 }
+    let exp = std.f32.floor(std.f32.log10(x))
+    let base = std.f32.pow(10.0, exp)
+    if !(base > 0.0) || !std.f32.is_finite(base) { return 1.0 }
+    let marks: [f32; 4] = [1.0, 2.0, 5.0, 10.0]
+    for m in marks {
+        let c = m * base
+        // A hair of the decade absorbs log10 landing just below an integer.
+        if c + 0.0001 * base >= x { return c }
+    }
+    10.0 * base
+}
+
+/// The 1-2-5 step just below a positive `x` (100 -> 50, 50 -> 20, 20 -> 10).
+pub fn nice_step_down(x: f32) -> f32 {
+    if !std.f32.is_finite(x) || !(x > 0.0) { return 1.0 }
+    let exp = std.f32.floor(std.f32.log10(x) + 0.000001)
+    let base = std.f32.pow(10.0, exp)
+    if !(base > 0.0) || !std.f32.is_finite(base) { return 1.0 }
+    let frac = x / base
+    if frac >= 9.0 { return 5.0 * base }
+    if frac >= 4.5 { return 2.0 * base }
+    if frac >= 1.5 { return 1.0 * base }
+    0.5 * base
+}
+
+/// Round axis that would fit `b` on a fresh chart. Non-negative series include zero.
+pub fn snap_bounds(b: Bounds) -> Axis {
+    let lo = if b.lo <= b.hi { b.lo } else { b.hi }
+    let hi = if b.lo <= b.hi { b.hi } else { b.lo }
+    if !std.f32.is_finite(lo) || !std.f32.is_finite(hi) { return Axis { lo: 0.0, hi: 1.0 } }
+    if lo >= 0.0 && hi <= 0.0 { return Axis { lo: 0.0, hi: 1.0 } }
+    let axis_lo = if lo >= 0.0 { 0.0 } else { -nice_ceil(-lo) }
+    let axis_hi = if hi <= 0.0 { 0.0 } else { nice_ceil(hi) }
+    if axis_hi > axis_lo { Axis { lo: axis_lo, hi: axis_hi } } else { Axis { lo: 0.0, hi: 1.0 } }
+}
+
+/// One step from `prev` toward `target`. An end that the data has outgrown jumps
+/// straight to `target`; an end that is too roomy moves a single round step.
+priv fn approach(prev: f32, target: f32, upper: bool) -> f32 {
+    if !std.f32.is_finite(prev) || !std.f32.is_finite(target) { return target }
+    if upper {
+        if target >= prev { return target }
+        let down = nice_step_down(prev)
+        if !(down < prev) { return target }
+        if down < target { target } else { down }
+    } else if target <= prev {
+        target
+    } else if prev < 0.0 {
+        let up = -nice_step_down(-prev)
+        if !(up > prev) { return target }
+        if up > target { target } else { up }
+    } else {
+        target
+    }
+}
+
+/// Next automatic axis. A zero-span `prev` snaps to the data. Otherwise the axis
+/// grows in one step and shrinks by one round step.
+pub fn relax_scale(prev: Axis, b: Bounds) -> Axis {
+    let target = snap_bounds(b)
+    if !(prev.hi > prev.lo) { return target }
+    let lo = approach(prev.lo, target.lo, false)
+    let hi = approach(prev.hi, target.hi, true)
+    if hi > lo { Axis { lo, hi } } else { target }
+}
+
+priv fn absorb(mut lo: f32, mut hi: f32, data: [Option<f32>], seen: bool) -> bool {
+    let found = seen
+    for i in 0..data.len() {
+        if data[i] is .Some(v) && std.f32.is_finite(v) {
+            if !found || v < lo { lo = v }
+            if !found || v > hi { hi = v }
+            found = true
+        }
+    }
+    found
+}
+
+/// Finite min and max across `data` and `second`. `None` and non-finite samples are gaps.
+pub fn series_bounds(data: [Option<f32>], second: [Option<f32>]) -> Option<Bounds> {
+    let lo: f32 = 0.0
+    let hi: f32 = 0.0
+    let seen = absorb(mut lo, mut hi, data, false)
+    let seen = absorb(mut lo, mut hi, second, seen)
+    if !seen { return .None }
+    .Some(Bounds { lo, hi })
+}
+
+/// Axis to draw. Automatic scales run through `relax_scale`; fixed scales are clamped
+/// only so a reversed pair still draws, and a non-finite pair falls back to 0..1.
+pub fn next_axis(data: [Option<f32>], second: [Option<f32>], scale: ChartScale) -> Axis {
+    match scale {
+        .Fixed { lo, hi } => {
+            if !std.f32.is_finite(lo) || !std.f32.is_finite(hi) { Axis { lo: 0.0, hi: 1.0 } }
+            else if hi >= lo { Axis { lo, hi } }
+            else { Axis { lo: hi, hi: lo } }
+        }
+        .Auto { axis } => match series_bounds(data, second) {
+            .None => if axis.hi > axis.lo { axis } else { Axis { lo: 0.0, hi: 1.0 } }
+            .Some(b) => relax_scale(axis, b),
+        },
+    }
+}
+
+/// One sample that a chart draws. `at` is its index in the full history, so the reduced
+/// line keeps the time axis. `joined` is false when the sample before it in the history, or
+/// any sample since the last kept one, is missing: the line must not cross that gap.
+@derive(Copy, Eq, Show)
+pub struct PlotPoint { pub at: u64, pub value: f32, pub joined: bool }
+
+/// The real samples of `data`, at most `max_points` of them (never fewer than 4), in order.
+/// A longer history is cut into equal slices and each slice keeps its minimum and its maximum,
+/// so every peak survives. The first and the last real samples are always kept.
+/// Pass the full ordered history: a `None` that was already dropped cannot be shown.
+/// Missing samples are not returned: they show up as `joined: false` on the next point.
+pub fn reduce_series(data: [Option<f32>], max_points: u64) -> Vec<PlotPoint> {
+    let n = data.len()
+    let room = if max_points < 4 { 4 } else { max_points }
+    let slices = if n <= room { n } else { (room - 2) / 2 }
+    let first: Option<u64> = .None
+    let last: u64 = 0
+    for i in 0..n {
+        if data[i] is .Some(x) && std.f32.is_finite(x) {
+            if first is .None { first = .Some(i) }
+            last = i
+        }
+    }
+    let out = Vec.with_capacity<PlotPoint>(if n < room { n } else { room })
+    let .Some(head) = first else { return out }
+    let joined = false
+    for s in 0..slices {
+        let from = s * n / slices
+        let to = (s + 1) * n / slices
+        let lo: Option<u64> = .None
+        let hi: Option<u64> = .None
+        let lo_v: f32 = 0.0
+        let hi_v: f32 = 0.0
+        for i in from..to {
+            if data[i] is .Some(x) && std.f32.is_finite(x) {
+                if lo is .None || x < lo_v { lo = .Some(i); lo_v = x }
+                if hi is .None || x > hi_v { hi = .Some(i); hi_v = x }
+            }
+        }
+        // Second pass, so `joined` sees every missing sample between two kept ones.
+        for i in from..to {
+            if data[i] is .Some(x) && std.f32.is_finite(x) {
+                if i == head || i == last || lo == .Some(i) || hi == .Some(i) {
+                    out.push(PlotPoint { at: i, value: x, joined })
+                    joined = true
+                }
+            } else {
+                joined = false
+            }
+        }
+    }
+    out
+}

@@ -1,0 +1,83 @@
+/// Pure text for bytes, rates, percents, durations and chart samples.
+/// A value that is not a real number is an em dash, never an invented zero.
+namespace rv.widgets
+
+/// One decimal, half away from zero. Non-finite input is an em dash.
+priv fn one_decimal(v: f64) -> str {
+    if !std.f64.is_finite(v) { return "—" }
+    let neg = v < 0.0
+    let x = if neg { -v } else { v }
+    let scaled = x * 10.0 + 0.5
+    if !std.f64.is_finite(scaled) || scaled >= 18446744073709551615.0 {
+        return if neg { "-${x}" } else { "${x}" }
+    }
+    let digits = scaled.to_u64()
+    let ip = digits / 10
+    let fp = digits % 10
+    let body = "${ip}.${fp}"
+    if neg && (ip != 0 || fp != 0) { "-${body}" } else { body }
+}
+
+/// A chart sample. Non-finite input is an em dash.
+pub fn format_sample(v: f32) -> str {
+    if !std.f32.is_finite(v) { return "—" }
+    one_decimal(v.to_f64())
+}
+
+priv fn format_scaled(value: f64, per_second: bool) -> str {
+    let units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"]
+    let scaled = value
+    let i: u64 = 0
+    while i + 1 < 7 && scaled >= 1024.0 {
+        scaled = scaled / 1024.0
+        i += 1
+    }
+    // Rounding 1023.96 KiB up must not print "1024.0 KiB".
+    if i + 1 < 7 && scaled >= 1023.95 {
+        scaled = scaled / 1024.0
+        i += 1
+    }
+    let suffix = if per_second { "/s" } else { "" }
+    "${one_decimal(scaled)} ${units[i]}${suffix}"
+}
+
+/// Bytes as text. Whole bytes below 1024 stay integers; larger values use one decimal
+/// and a 1024-based unit (KiB, MiB, GiB, TiB, PiB, EiB).
+pub fn format_bytes(bytes: u64) -> str {
+    if bytes < 1024 { return "${bytes} B" }
+    format_scaled(bytes.to_f64(), false)
+}
+
+/// Bytes per second. Negative and non-finite rates are an em dash, not zero.
+pub fn format_bytes_per_second(bytes_per_second: f64) -> str {
+    if !std.f64.is_finite(bytes_per_second) || bytes_per_second < 0.0 { return "—" }
+    if bytes_per_second < 1024.0 { return "${one_decimal(bytes_per_second)} B/s" }
+    format_scaled(bytes_per_second, true)
+}
+
+/// A ratio as a percent, rounded to the nearest whole number, half away from zero.
+/// Non-finite input is an em dash, not zero.
+pub fn format_percent(ratio: f32) -> str {
+    if !std.f32.is_finite(ratio) { return "—" }
+    let size = (if ratio < 0.0 { -ratio } else { ratio }).to_f64() * 100.0
+    let n = (size + 0.5).to_u64()
+    if ratio < 0.0 && n > 0 { "-${n}%" } else { "${n}%" }
+}
+
+/// A duration in seconds as hours, minutes and seconds. Zero parts are omitted,
+/// except a duration of zero, which is "0 s".
+pub fn format_duration(total_seconds: u64) -> str {
+    if total_seconds < 60 { return "${total_seconds} s" }
+    let s = total_seconds % 60
+    let minutes = total_seconds / 60
+    if minutes < 60 {
+        if s == 0 { return "${minutes} m" }
+        return "${minutes} m ${s} s"
+    }
+    let m = minutes % 60
+    let h = minutes / 60
+    if m == 0 && s == 0 { return "${h} h" }
+    if s == 0 { return "${h} h ${m} m" }
+    if m == 0 { return "${h} h ${s} s" }
+    "${h} h ${m} m ${s} s"
+}

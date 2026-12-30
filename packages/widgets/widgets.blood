@@ -1,23 +1,14 @@
+/// Stat card, usage bar and the shared loading / unavailable / stale tile.
+/// Charts and formatting live in the sibling files of this package.
 namespace rv.widgets
 
 /// The three states a metric tile can render without a value. The value state is
-/// drawn by the caller's own widgets.
+/// drawn by the caller's own widgets (`stat`, `line_chart`, `usage_bar`).
 @derive(Copy, Eq, Show)
 pub enum MetricState {
     Loading
     Unavailable { reason: rv.core.CollectError }
     Stale
-}
-
-/// Line chart of up to 240 points; `None` in the series draws a gap.
-/// F00 placeholder; F07 draws it on `v.canvas` with a fixed or automatic scale.
-pub fn line_chart<Msg>(mut v: ui.View<Msg>, key: str, data: [Option<f32>]) {
-    v.text(key, "chart stub: ${data.len()} points", ui.StyleId.none())
-}
-
-/// Small chart without labels. F00 placeholder; F07 implements it.
-pub fn spark<Msg>(mut v: ui.View<Msg>, key: str, data: [Option<f32>]) {
-    v.text(key, "spark stub: ${data.len()} points", ui.StyleId.none())
 }
 
 /// Title, main value, secondary text for one metric tile.
@@ -27,35 +18,84 @@ pub struct StatCard {
     pub secondary: str
 }
 
-/// Title, main value, secondary text. F00 placeholder; F07 implements it.
-pub fn stat<Msg>(mut v: ui.View<Msg>, key: str, card: StatCard) {
-    v.text(key, "${card.title}: ${card.value} (${card.secondary})", ui.StyleId.none())
-}
-
-/// Ratio bar with warning and danger limits. F00 placeholder; F07 implements it.
-pub fn usage_bar<Msg>(mut v: ui.View<Msg>, key: str, ratio: f32) {
-    v.text(key, "usage stub: ${format_percent(ratio)}", ui.StyleId.none())
-}
-
-/// Loading, unavailable or stale, drawn the same way everywhere.
-/// F00 placeholder; F07 implements the real tile.
-pub fn metric_state<Msg>(mut v: ui.View<Msg>, key: str, state: MetricState) {
-    let label = match state {
-        .Loading => "loading"
-        .Unavailable { reason } => "not available: $reason"
-        .Stale => "stale"
+priv fn reason_text(reason: rv.core.CollectError) -> str {
+    match reason {
+        .Unsupported => "Unsupported. This system does not provide this metric.",
+        .Denied => "Denied. This user cannot read this metric.",
+        .Gone => "Gone. The source disappeared before it could be read.",
+        .Malformed => "Malformed. The system returned data that could not be read.",
+        .Os { code } => "Os ${code}. The system call failed.",
     }
-    v.text(key, label, ui.StyleId.none())
 }
 
-/// Bytes as text. F00 placeholder; F07 formats KiB/MiB/GiB with one decimal.
-pub fn format_bytes(bytes: u64) -> str { "${bytes} B" }
+/// Title, main value and secondary text. Digits use a tabular face so they do not shift.
+/// `dark` defaults to true so existing three-argument calls keep working.
+pub fn stat<Msg>(mut v: ui.View<Msg>, key: str, card: StatCard, dark: bool = true) {
+    let t = palette(dark)
+    let title = card.title
+    let value = card.value
+    let secondary = card.secondary
+    ui.kit.card(mut v, key, 12.0, 4.0, 8.0, if dark { .Dark } else { .Light }) { mut v =>
+        let title_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(t.muted) })
+        let value_st = v.style(ui.Style { font: ui.Font.sized(22.0, ui.FACE_TABULAR_MONO), color: .Some(t.text) })
+        let secondary_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_TABULAR_MONO), color: .Some(t.muted) })
+        v.text("title", title, title_st)
+        v.text("value", value, value_st)
+        v.text("secondary", secondary, secondary_st)
+    }
+}
 
-/// Bytes per second as text. F00 placeholder; F07 formats it like `format_bytes`.
-pub fn format_bytes_per_second(bytes_per_second: f64) -> str { "${bytes_per_second} B/s" }
+priv const METER_W: f32 = 160.0
 
-/// A 0..1 ratio as a percentage.
-pub fn format_percent(ratio: f32) -> str { "${(ratio * 100.0).to_u64()}%" }
+/// Ratio bar with warning and danger limits: the main colour, then amber, then red. The percent and the band word (ok, warning,
+/// danger) are always written, so colour is not the only signal. A non-finite ratio draws
+/// neither a bar nor a zero: the text says it is not a reading.
+/// Defaults: warn at 0.70, danger at 0.90, dark palette.
+pub fn usage_bar<Msg>(mut v: ui.View<Msg>, key: str, ratio: f32, warn_at: f32 = 0.70, danger_at: f32 = 0.90, dark: bool = true) {
+    let t = palette(dark)
+    let num = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_TABULAR_MONO), color: .Some(t.text) })
+    v.row(key, ui.Box { gap: 10.0, align: .Center }) { mut v =>
+        if !std.f32.is_finite(ratio) {
+            v.text("value", "—  not a reading", num)
+        } else {
+            let band = if std.f32.is_finite(danger_at) && ratio >= danger_at {
+                "danger"
+            } else if std.f32.is_finite(warn_at) && ratio >= warn_at {
+                "warning"
+            } else {
+                "ok"
+            }
+            let label = "${format_percent(ratio)}  ${band}"
+            let ink = if band == "danger" { t.danger } else if band == "warning" { t.warning } else { t.accent }
+            let track = v.style(ui.Style { corners: .Capsule, bg: .Some(t.subtle.with_alpha(0.30)), clip_children: true })
+            let fill = v.style(ui.Style { corners: .Capsule, bg: .Some(ink) })
+            v.row("meter", ui.Box { w: .Fixed(METER_W), h: .Fixed(6.0), style: track }) { mut v =>
+                v.decorative()
+                v.col("fill", ui.Box { w: .Fixed(METER_W * ui.clamp01(ratio)), h: .Fill, style: fill }) { mut _v => }
+            }
+            v.text("value", label, num)
+        }
+    }
+}
 
-/// A duration in seconds as text. F00 placeholder; F07 formats h/m/s.
-pub fn format_duration(total_seconds: u64) -> str { "${total_seconds} s" }
+/// Loading, unavailable or stale, with the same words everywhere. The reason is text.
+/// `dark` defaults to true.
+pub fn metric_state<Msg>(mut v: ui.View<Msg>, key: str, state: MetricState, dark: bool = true) {
+    match state {
+        .Loading => {
+            let t = palette(dark)
+            let label = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(t.text) })
+            v.col(key, ui.Box { gap: 8.0 }) { mut v =>
+                v.text("label", "Loading", label)
+                ui.kit.skeleton_lines(mut v, "bones", 3, 10.0, 6.0, if dark { .Dark } else { .Light })
+            }
+        }
+        .Unavailable { reason } => {
+            let message = reason_text(reason)
+            ui.kit.callout(mut v, key, .Warn, "Not available", message, if dark { .Dark } else { .Light })
+        }
+        .Stale => {
+            ui.kit.callout(mut v, key, .Warn, "Stale", "The last reading is older than three sample intervals.", if dark { .Dark } else { .Light })
+        }
+    }
+}

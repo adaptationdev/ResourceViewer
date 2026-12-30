@@ -1,0 +1,81 @@
+/// The navigation entry and the switch, in the app's main colour. `ui.kit` always paints
+/// its own accent, which is red, and the engine's focus ring always uses the text colour, so
+/// both controls are built from parts. The button inside each one keeps the kit's behaviour:
+/// Tab focus, Enter and Space, one hit target, and its role and state for screen readers.
+namespace rv.widgets
+
+priv const SWITCH_W: f32 = 44.0
+priv const SWITCH_H: f32 = 20.0
+priv const FOCUS_W: f32 = 2.0
+/// Space between a control and its focus ring, plus the ring.
+priv const RING_INSET: f32 = 4.0
+
+/// The focusable part of `nav_item` and `switch`, as a child of the control's own key.
+/// Pass `id_of_the_control.child(ACTION)` to `Cmds.focus`.
+pub const ACTION: str = "action"
+
+/// Clear button whose border appears, in the main colour, when it has keyboard focus.
+priv fn focus_style(p: Palette, ink: ui.Color, font: ui.Font, pad: ui.Insets, hover: Option<ui.Color>) -> ui.Style {
+    ui.Style {
+        font
+        bg: .Some(ui.Color.clear())
+        hover_bg: hover
+        pressed_bg: hover
+        color: .Some(ink)
+        border_w: FOCUS_W
+        border: .Some(ui.Color.clear())
+        pressed_border: .Some(p.accent)
+        radius: 9.0
+        pad
+    }
+}
+
+/// One sidebar entry, 38 points high. The selected one is filled with the main colour and
+/// is announced as selected.
+pub fn nav_item<Msg>(mut v: ui.View<Msg>, key: str, label: str, selected: bool, move msg: Msg, dark: bool = true) {
+    let p = palette(dark)
+    let hover = if selected { Option<ui.Color>.None } else { Option<ui.Color>.Some(p.text.with_alpha(0.08)) }
+    let ink = if selected { p.on_accent } else { p.text }
+    let font = ui.Font.sized(13.0, if selected { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
+    let action = v.style(focus_style(p, ink, font, ui.Insets.xy(14.0, 10.0), hover))
+    v.stack(key, ui.Box { h: .Fixed(38.0) }) { mut v =>
+        if selected {
+            v.col("back", ui.Box { h: .Fill, pad: ui.Insets.all(RING_INSET) }) { mut v =>
+                v.decorative()
+                let fill = v.style(ui.Style { bg: .Some(p.accent), radius: 6.0 })
+                v.col("fill", ui.Box { h: .Fill, style: fill }) { mut _v => }
+            }
+        }
+        v.button_box(ACTION, label, .Fill, .Fill, action, move msg)
+        if selected { v.describe(ui.SELECTED, "") }
+    }
+}
+
+/// A labelled switch. The whole row is the target. The thumb's side shows the state as well
+/// as the track's colour. Geometry and motion follow `ui.kit.switch`.
+pub fn switch<Msg>(mut v: ui.View<Msg>, key: str, label: str, checked: bool, move msg: Msg, dark: bool = true) {
+    let p = palette(dark)
+    let pad = ui.Insets { left: 14.0, top: 11.0, right: SWITCH_W + 24.0, bottom: 11.0 }
+    let action = v.style(focus_style(p, p.text, ui.Font.sized(13.0, ui.FACE_MEDIUM), pad, .None))
+    let thumb_ink = if checked { p.on_accent } else { p.surface }
+    v.stack(key, ui.Box { h: .Fixed(42.0) }) { mut v =>
+        v.button_box(ACTION, label, .Fill, .Fill, action, move msg)
+        v.describe_switch(checked)
+        v.row("overlay", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: 0.0, top: 0.0, right: 12.0, bottom: 0.0 } }) { mut v =>
+            v.decorative()
+            v.spacer("lead", .Fill, .Fill)
+            let curve = ui.kit.REGULAR_SWITCH
+            let track = v.style(ui.Style { corners: .Capsule, bg: .Some(p.subtle) })
+            v.stack("track", ui.Box { w: .Fixed(SWITCH_W), h: .Fixed(SWITCH_H), style: track }) { mut v =>
+                let on = v.style(ui.Style { corners: .Capsule, bg: .Some(p.accent), opacity: if checked { 1.0 } else { 0.0 }, animate: true })
+                v.col("on", ui.Box { h: .Fill, style: on }) { mut _v => }
+                let knob = curve.thumb(if checked { 1.0 } else { 0.0 }, 0.0)
+                let rail = ui.Insets { left: knob.x, top: knob.y, right: SWITCH_W - knob.w - knob.x, bottom: knob.y }
+                v.col("rail", ui.Box { h: .Fill, pad: rail }) { mut v =>
+                    let thumb = v.style(ui.Style { corners: .Capsule, bg: .Some(thumb_ink), animate: true })
+                    v.col("thumb", ui.Box { w: .Fixed(knob.w), h: .Fixed(knob.h), style: thumb }) { mut _v => }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,57 @@
+/// The one place that defines the app's colours. The main colour is the teal of the
+/// app icon (`apps/desktop/assets/icon.svg`, #22c7b8). Red means danger and nothing else.
+/// Views should take their colours from `palette(dark)`, not from `ui.Theme`, whose accent is red.
+namespace rv.widgets
+
+/// Every colour a view needs, for one theme. The ratios are checked in `widgets_tests.blood`:
+/// at least 4.5:1 for text and 3:1 for lines and controls, on both `bg` and `surface`.
+@derive(Copy)
+pub struct Palette {
+    pub bg: ui.Color
+    pub surface: ui.Color
+    pub text: ui.Color
+    pub muted: ui.Color
+    pub subtle: ui.Color
+    /// Selection, focus, switches and chart lines.
+    pub accent: ui.Color
+    /// The area under a chart line: translucent, so the grid shows through.
+    pub fill: ui.Color
+    /// Text and marks drawn on top of `accent`.
+    pub on_accent: ui.Color
+    /// The second series of a chart. It is also dashed.
+    pub second: ui.Color
+    pub warning: ui.Color
+    /// The only red. Use it for danger levels alone.
+    pub danger: ui.Color
+}
+
+pub fn palette(dark: bool) -> Palette {
+    let t = if dark { ui.Theme.dark() } else { ui.Theme.light() }
+    let accent = if dark { 0x22c7b8u32 } else { 0x0f766eu32 }
+    let on_accent = if dark { 0x0f1626u32 } else { 0xffffffu32 }
+    let warning = if dark { 0xe0ae57u32 } else { 0x9a5b00u32 }
+    let danger = if dark { 0xf87171u32 } else { 0xc62828u32 }
+    Palette {
+        bg: t.bg
+        surface: t.surface
+        text: t.text
+        muted: t.muted
+        subtle: t.subtle
+        accent: ui.Color.from_rgb(accent, 1.0)
+        // The renderer blends in linear light, which needs a lighter ink and more of it on white.
+        fill: ui.Color.from_rgb(0x22c7b8u32, if dark { 0.09 } else { 0.28 })
+        on_accent: ui.Color.from_rgb(on_accent, 1.0)
+        second: t.text
+        warning: ui.Color.from_rgb(warning, 1.0)
+        danger: ui.Color.from_rgb(danger, 1.0)
+    }
+}
+
+priv fn luminance(c: ui.Color) -> f32 { 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b }
+
+/// WCAG contrast ratio of two opaque colours, from 1 to 21. `ui.Color` channels are linear.
+pub fn contrast(a: ui.Color, b: ui.Color) -> f32 {
+    let x = luminance(a)
+    let y = luminance(b)
+    if x > y { (x + 0.05) / (y + 0.05) } else { (y + 0.05) / (x + 0.05) }
+}

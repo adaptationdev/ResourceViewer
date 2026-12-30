@@ -1,8 +1,7 @@
 /// The desktop shell: the sidebar, the page enum, and the glue that joins every
 /// view through `View.scope` and `Cmds.scope`. Each view keeps its own `State`,
 /// `Msg`, `draw` and `on` in `views/`; the shell only wraps and routes.
-/// F00 ships the skeleton with stub views; F07 (docs/plan/features/F07-ui-shell.md)
-/// owns the window, theme and live main loop from here on.
+/// F07 owns the window, the theme, keyboard navigation and the live main loop.
 namespace rv.desktop
 
 /// One page per sidebar entry, in sidebar order.
@@ -12,6 +11,10 @@ pub enum Page { Overview, Cpu, Memory, Disk, Network, Gpu, Processes, Sensors, S
 pub const PAGES: [str; 9] = [
     "Overview", "CPU", "Memory", "Disk", "Network", "GPU", "Processes", "Sensors", "Settings",
 ]
+
+/// Minimum window content size, in logical points.
+pub const MIN_W: f32 = 800.0
+pub const MIN_H: f32 = 560.0
 
 pub fn page_index(p: Page) -> u64 {
     match p {
@@ -41,11 +44,11 @@ pub fn page_at(i: u64) -> Page {
     }
 }
 
-/// Everything the window can react to: navigation, plus one wrapped message per
-/// view. `View.scope` and `Cmds.scope` map a view's own `Msg` into this enum.
+/// Everything the window can react to: navigation, the theme, plus one wrapped message per view.
 @derive(Copy)
 pub enum Msg {
     Nav(Page)
+    ToggleTheme
     Overview(views.overview.Msg)
     Cpu(views.cpu.Msg)
     Memory(views.memory.Msg)
@@ -57,9 +60,17 @@ pub enum Msg {
     Settings(views.settings.Msg)
 }
 
-/// The whole application state: the current page plus each view's own state.
+/// The whole application state: the current page, the theme, the sampler store,
+/// and each view's own state.
+/// `store` is updated on the main thread. Views do not take it yet; passing it
+/// into `views.*.draw` is an integrator change once those signatures grow a store
+/// argument (see the F07 pull request).
 pub struct State {
     pub page: Page
+    /// True while the shell uses the dark palette. A bool, not `ui.tokens.Theme`:
+    /// `apps/desktop/package.blood` does not depend on `ui.tokens`, and that file is frozen.
+    pub dark: bool
+    pub store: rv.sampler.Store
     pub overview: views.overview.State
     pub cpu: views.cpu.State
     pub memory: views.memory.State
@@ -74,6 +85,8 @@ pub struct State {
 pub fn State.new() -> State {
     State {
         page: .Overview,
+        dark: true,
+        store: rv.sampler.Store.new(),
         overview: views.overview.State {},
         cpu: views.cpu.State {},
         memory: views.memory.State {},
@@ -83,6 +96,40 @@ pub fn State.new() -> State {
         processes: views.processes.State {},
         sensors: views.sensors.State {},
         settings: views.settings.State {},
+    }
+}
+
+priv fn state_code<T>(r: rv.sampler.Reading<T>) -> u32 {
+    match r {
+        .Loading => 0,
+        .Ready { .. } => 1,
+        .Unavailable { .. } => 2,
+        .Stale { .. } => 3,
+    }
+}
+
+/// The state of all eight metrics, two bits each. The main loop compares it before and
+/// after `Store.tick` to know when time alone changed what is on screen.
+pub fn metric_states(s: rv.sampler.Store) -> u32 {
+    let codes = [
+        state_code(rv.sampler.Store.cpu(s)), state_code(rv.sampler.Store.memory(s)),
+        state_code(rv.sampler.Store.disk(s)), state_code(rv.sampler.Store.volumes(s)),
+        state_code(rv.sampler.Store.net(s)), state_code(rv.sampler.Store.processes(s)),
+        state_code(rv.sampler.Store.gpus(s)), state_code(rv.sampler.Store.sensors(s)),
+    ]
+    let all = 0u32
+    for c in codes { all = all * 4 + c }
+    all
+}
+
+/// Standard window: 1000 by 640, at least 800 by 560. `dark` selects the window theme.
+pub fn window_spec(dark: bool) -> ui.app.WindowSpec {
+    ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.Size { w: 1000.0, h: 640.0 }
+            min: .Some(ui.Size { w: MIN_W, h: MIN_H })
+        }
+        theme: if dark { .Dark } else { .Light }
     }
 }
 
@@ -96,27 +143,40 @@ fn wrap_processes(move m: views.processes.Msg) -> Msg { .Processes(move m) }
 fn wrap_sensors(move m: views.sensors.Msg) -> Msg { .Sensors(move m) }
 fn wrap_settings(move m: views.settings.Msg) -> Msg { .Settings(move m) }
 
-/// Sidebar plus the current page. Each page is a `View.scope`, so its keys and
-/// messages stay its own.
+fn nav_id(i: u64) -> ui.Id {
+    ui.key("root").child("sidebar").child("nav${i}").child(rv.widgets.ACTION)
+}
+
+/// Sidebar plus the current page. Digit keys with Ctrl or Cmd select a page.
+/// The shortcuts are registered on the window, before any row, so they are not
+/// tied to whichever control has focus. Each page is a `View.scope`.
 pub fn draw(s: State, mut v: ui.View<Msg>) {
-    let t = ui.Theme.dark()
+    for i in 0..9u64 {
+        let page = page_at(i)
+        let ch = 49u32 + i.to_u32()
+        v.key(.Char { ch }, ui.Mods { ctrl: true }, .Nav(page))
+        v.key(.Char { ch }, ui.Mods { cmd: true }, .Nav(page))
+    }
+    let t = rv.widgets.palette(s.dark)
     let root = v.style(ui.Style { bg: .Some(t.bg) })
     let side = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.all(12.0) })
+    let page_st = v.style(ui.Style { bg: .Some(t.bg), color: .Some(t.text), pad: ui.Insets.all(20.0) })
     let title = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
-    let muted = v.style(ui.Style { color: .Some(t.muted) })
+    let muted = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) })
     v.row("root", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
-        v.col("sidebar", ui.Box { w: .Fixed(190.0), h: .Fill, gap: 4.0, style: side }) { mut v =>
+        v.col("sidebar", ui.Box { w: .Fixed(200.0), h: .Fill, gap: 4.0, style: side }) { mut v =>
             v.text("app", "Resource Viewer", title)
-            v.space()
+            v.spacer("under_title", .Fill, .Fixed(6.0))
             for i in 0..9u64 {
                 let page = page_at(i)
-                let kind = if page == s.page { ui.kit.ButtonKind.Primary } else { ui.kit.ButtonKind.Secondary }
-                ui.kit.button(mut v, "nav${i}", PAGES[i], ui.kit.ButtonStyle { kind, fill: true }, .Dark, .Nav(page))
+                rv.widgets.nav_item(mut v, "nav${i}", PAGES[i], page == s.page, .Nav(page), s.dark)
             }
             v.space()
-            v.text("foot", "F00 stub shell", muted)
+            ui.kit.divider_h(mut v, "rule", if s.dark { .Dark } else { .Light })
+            rv.widgets.switch(mut v, "theme", "Dark theme", s.dark, .ToggleTheme, s.dark)
+            v.text("keys", "Ctrl or Cmd + 1-9", muted)
         }
-        v.col("content", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(20.0) }) { mut v =>
+        v.col("content", ui.Box { w: .Fill, h: .Fill, style: page_st }) { mut v =>
             match s.page {
                 .Overview => v.scope("overview", wrap_overview, |mut v| views.overview.draw(s.overview, mut v)),
                 .Cpu => v.scope("cpu", wrap_cpu, |mut v| views.cpu.draw(s.cpu, mut v)),
@@ -132,11 +192,15 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     }
 }
 
-/// Routes one message: navigation here, everything else to the view it belongs
-/// to, through `Cmds.scope`.
+/// Routes one message: navigation and theme here, everything else to its view.
+/// Navigation moves keyboard focus onto that sidebar entry so the focus ring is visible.
 pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     match move msg {
-        .Nav(p) => s.page = p,
+        .Nav(p) => {
+            s.page = p
+            cmds.focus(nav_id(page_index(p)))
+        }
+        .ToggleTheme => s.dark = !s.dark,
         .Overview(m) => cmds.scope(wrap_overview, |mut c| views.overview.on(mut s.overview, move m, mut c)),
         .Cpu(m) => cmds.scope(wrap_cpu, |mut c| views.cpu.on(mut s.cpu, move m, mut c)),
         .Memory(m) => cmds.scope(wrap_memory, |mut c| views.memory.on(mut s.memory, move m, mut c)),
