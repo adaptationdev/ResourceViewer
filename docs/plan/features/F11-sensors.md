@@ -8,7 +8,7 @@
 
 1. Linux temperatures: `/sys/class/hwmon/hwmon*/temp*_input` in thousandths of a degree, with `temp*_label` when present. `hwmonN` numbers change between boots, so label by device name.
 2. Linux battery: `/sys/class/power_supply`. Devices expose either `energy_*` or `charge_*`. Ignore mouse and keyboard batteries (`scope` = `Device`).
-3. Windows battery: `GetSystemPowerStatus`; 255 means unknown and 128 means no battery.
+3. Windows battery: `GetSystemPowerStatus`; 255 means unknown and 128 means no battery. An unknown AC state maps to `charging: None` (the contract made it `Option<bool>`); no battery means no `Battery` at all.
 4. macOS battery: IOKit power sources, releasing every object.
 5. Windows and macOS CPU temperatures have no public unprivileged API. Return an empty list and explain it in the view. Do not bundle a kernel driver.
 

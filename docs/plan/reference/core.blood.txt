@@ -2,7 +2,10 @@
 /// derived from two readings by pure functions, so collectors never keep previous values.
 /// [Planning snapshot. The live contract is packages/core/core.blood; F00 copied this file
 /// there and added @derive(std.Json) to every reading type so `rv.probe --json` can print
-/// them. That JSON shape is part of the frozen contract.]
+/// them — that JSON shape is part of the frozen contract. After the fresh-session review,
+/// F00 also made `cpu_ns`/`memory`/`threads` (Process), the swap fields (MemoryReading) and
+/// `charging` (Battery) optional, and tri-stated link state as `Link` in place of `up: bool`,
+/// so no collector ever has to invent a zero.]
 namespace rv.core
 
 @derive(Copy, Eq, Show)

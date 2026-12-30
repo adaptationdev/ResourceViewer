@@ -6,7 +6,7 @@
 
 ## Steps
 
-1. Linux: `/proc/net/dev`. Read up/down from `/sys/class/net/<name>/operstate`; `unknown` is normal for some devices. A name can be directly followed by its number after the colon.
+1. Linux: `/proc/net/dev`. Read up/down from `/sys/class/net/<name>/operstate`; `unknown` is normal for some devices, and the contract's `Link` enum keeps it distinct from `Down` (`rv.core.Link`). A name can be directly followed by its number after the colon.
 2. Windows: `GetIfTable2`, released with `FreeMibTable` on every path. Filter layers that repeat the same adapter (filter drivers, WFP, QoS).
 3. macOS: `sysctl` with `NET_RT_IFLIST2`. `getifaddrs` counters are 32-bit and wrap.
 4. Mark loopback. Do not hide VPN or virtual adapters; the view decides.

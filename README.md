@@ -7,9 +7,15 @@ metric is read through direct OS APIs over FFI.
 
 Status: **foundation (F00) complete.** The workspace, the frozen shared contract
 (`rv.core`), the collector stubs, the probe app and the desktop shell exist and
-CI is green on all three operating systems. The collectors and the live views
-are being filled in feature by feature; until then every metric reports
+`tools/verify` passes from a fresh clone. The collectors and the live views are
+being filled in feature by feature; until then every metric reports
 "not available" instead of guessing. See [docs/plan/STATUS.md](docs/plan/STATUS.md).
+
+There is no CI: the repository owner opted out of GitHub Actions billing
+(2026-12-30). Verification is local: every pull request runs
+`tools/verify.ps1` (Windows) or `tools/verify.sh` (Linux/macOS) before review,
+and cross-lowering checks the other operating systems' IR. Linux and macOS are
+otherwise verified only when someone runs the script on them.
 
 ## Try it
 

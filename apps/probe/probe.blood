@@ -105,7 +105,12 @@ fn describe(prev: Option<[rv.core.Update]>, index: u64, now: rv.core.Update, mut
         },
         .Memory(r) => {
             let cached = if r.cached is .Some(c) { "${c}" } else { "-" }
-            lines.push("memory: total ${r.total} B, available ${r.available} B, cached ${cached} B, swap ${r.swap_used}/${r.swap_total} B")
+            let swap = match (r.swap_total, r.swap_used) {
+                (.Some(total), .Some(used)) => "swap ${used}/${total} B",
+                (.Some(total), .None) => "swap -/${total} B",
+                _ => "swap not available",
+            }
+            lines.push("memory: total ${r.total} B, available ${r.available} B, cached ${cached} B, ${swap}")
         },
         .Disk(r) => {
             lines.push("disk: ${r.devices.len()} device(s)")

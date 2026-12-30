@@ -2,7 +2,7 @@
 
 **Goal:** the window, sidebar, theme and reusable chart widgets.
 
-**Owns:** `packages/widgets/**`, `apps/desktop/main.blood`, `apps/desktop/shell.blood`
+**Owns:** `packages/widgets/**`, `apps/desktop/main.blood`, `apps/desktop/shell.blood`, `apps/desktop/shell_tests.blood`
 
 ## Widgets
 

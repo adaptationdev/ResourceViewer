@@ -5,6 +5,7 @@ Package {
     name: "rv.probe"
     version: "0.1.0"
     entry: "rv.probe.main"
+    // .Env is std.os.args(), .Clock the gap sleep, .Process ignore_sigpipe.
     caps: [.Env, .Fs, .Stdio, .Clock, .Process]
     deps: [
         Dep { name: "rv.core" }

@@ -45,37 +45,57 @@ pub fn History.last(h: History) -> Option<f32> {
 }
 
 /// At most `max_points` points in order, always keeping the running minimum and
-/// maximum so downsampling never hides a spike.
+/// maximum so downsampling never hides a spike. With four or more slots the
+/// first and last point survive too; with fewer than four slots the stride
+/// alone decides, because the extremes cannot all fit.
 pub fn History.downsample(h: History, max_points: u64) -> Vec<Option<f32>> {
     let n = h.points.len()
     if max_points == 0 { return [] }
     if n <= max_points { return h.points.clone() }
-    // Two slots are reserved for the extremes; the rest stride evenly,
-    // always including the first and last point.
-    let budget = if max_points <= 2 { max_points } else { max_points - 2 }
     let picked = std.Set.new<u64>()
-    if budget > 0 {
-        let step = (n - 1).to_f64() / budget.to_f64()
+    if max_points >= 4 {
+        // The ends, the running minimum and the maximum, then an even stride
+        // within whatever budget is left.
+        picked.insert(0)
+        picked.insert(n - 1)
+        let min_i: u64 = 0
+        let min_v: f32 = 0.0
+        let max_i: u64 = 0
+        let max_v: f32 = 0.0
+        let seen = false
+        for i in 0..n {
+            if h.points[i] is .Some(x) {
+                if !seen || x <= min_v { min_v = x; min_i = i }
+                if !seen || x >= max_v { max_v = x; max_i = i }
+                seen = true
+            }
+        }
+        if seen { picked.insert(min_i); picked.insert(max_i) }
+        let room = max_points - picked.len()
+        if room > 0 {
+            let step = (n - 1).to_f64() / room.to_f64()
+            let k: u64 = 0
+            while k < room {
+                let at = (k.to_f64() * step).to_u64()
+                if at > n - 1 { picked.insert(n - 1) } else { picked.insert(at) }
+                k += 1
+            }
+        }
+    } else {
+        // Too few slots for the extremes: an even stride that spans the series.
+        if max_points == 1 {
+            let only = Vec.with_capacity<Option<f32>>(1)
+            only.push(h.points[n - 1])
+            return only
+        }
+        let step = (n - 1).to_f64() / (max_points - 1).to_f64()
         let k: u64 = 0
-        while k < budget {
+        while k < max_points {
             let at = (k.to_f64() * step).to_u64()
             if at > n - 1 { picked.insert(n - 1) } else { picked.insert(at) }
             k += 1
         }
     }
-    let min_i: u64 = 0
-    let min_v: f32 = 0.0
-    let max_i: u64 = 0
-    let max_v: f32 = 0.0
-    let seen = false
-    for i in 0..n {
-        if h.points[i] is .Some(x) {
-            if !seen || x <= min_v { min_v = x; min_i = i }
-            if !seen || x >= max_v { max_v = x; max_i = i }
-            seen = true
-        }
-    }
-    if seen { picked.insert(min_i); picked.insert(max_i) }
     let out = Vec.with_capacity<Option<f32>>(picked.len())
     for i in 0..n {
         if picked.contains(i) { out.push(h.points[i]) }

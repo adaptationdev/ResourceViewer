@@ -5,7 +5,8 @@
 #   .\tools\verify.ps1
 #
 # Cross-lowering proves types and symbols for the other two operating systems;
-# it does not link or run them. CI runs the probe natively on all three OSes.
+# it does not link or run them. There is no CI: whoever owns a change runs this
+# script on their OS, and Linux/macOS coverage is whoever runs verify.sh there.
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot

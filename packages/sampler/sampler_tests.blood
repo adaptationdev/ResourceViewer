@@ -10,21 +10,23 @@ test "history keeps its capacity and reports the last point" {
     assert History.last(h) == .Some(4.0)
 }
 
-test "downsample keeps the minimum and maximum" {
+test "downsample keeps the minimum, maximum and newest point" {
     let h = History.with_capacity(600)
     for i in 0..100 {
-        let point: Option<f32> = if i == 97 { .Some(99.0) } else if i == 3 { .Some(-5.0) } else { .Some(i.to_f32() / 200.0) }
+        let point: Option<f32> = if i == 97 { .Some(99.0) } else if i == 3 { .Some(-5.0) } else if i == 99 { .Some(42.0) } else { .Some(i.to_f32() / 200.0) }
         History.push(mut h, point)
     }
     let out = History.downsample(h, 10)
     assert out.len() <= 10
     let has_min = false
     let has_max = false
+    let has_last = false
     for p in out.view_of() {
         if p == .Some(-5.0) { has_min = true }
         if p == .Some(99.0) { has_max = true }
+        if p == .Some(42.0) { has_last = true }
     }
-    assert has_min && has_max
+    assert has_min && has_max && has_last
 }
 
 test "store stub stays loading" {

@@ -15,6 +15,12 @@ pub struct Settings {
     /// Show network rates in bits instead of bytes.
     pub network_bits: bool = false
     pub reduced_motion: bool = false
+    /// The window size to restore on start.
+    pub window_w: u64 = 1000
+    pub window_h: u64 = 640
+    // The last visited page is F12's to design: it is a shell concept
+    // (`rv.desktop.Page`) and cannot live in this package; F12 picks a
+    // representation here (for example the page's index or its sidebar label).
 }
 
 /// The values a fresh install runs with.

@@ -28,8 +28,9 @@ pub struct MemoryReading {
     pub total: u64 = 0
     pub available: u64 = 0
     pub cached: Option<u64> = .None
-    pub swap_total: u64 = 0
-    pub swap_used: u64 = 0
+    /// `None` when the OS offers no unprivileged swap source; never an invented zero.
+    pub swap_total: Option<u64> = .None
+    pub swap_used: Option<u64> = .None
 }
 
 @derive(Eq, Show, std.Json)
@@ -42,8 +43,13 @@ pub struct Volume { pub mount: str, pub filesystem: str, pub total: u64 = 0, pub
 @derive(Eq, Show, std.Json)
 pub struct VolumeReading { pub volumes: Vec<Volume> = [] }
 
+/// Interface link state as the OS reports it; `Unknown` is normal for some
+/// devices (Linux operstate `unknown`, Windows testing/dormant).
+@derive(Copy, Eq, Show, std.Json)
+pub enum Link { Up, Down, Unknown }
+
 @derive(Eq, Show, std.Json)
-pub struct NetCounters { pub name: str, pub up: bool = false, pub loopback: bool = false, pub rx_bytes: u64 = 0, pub tx_bytes: u64 = 0 }
+pub struct NetCounters { pub name: str, pub link: Link = .Unknown, pub loopback: bool = false, pub rx_bytes: u64 = 0, pub tx_bytes: u64 = 0 }
 @derive(Eq, Show, std.Json)
 pub struct NetReading { pub taken_ns: u64 = 0, pub interfaces: Vec<NetCounters> = [] }
 
@@ -60,9 +66,11 @@ pub struct Process {
     pub command: Option<str> = .None
     pub user: Option<str> = .None
     pub state: ProcessState = .Unknown
-    pub threads: u32 = 0
-    pub cpu_ns: u64 = 0
-    pub memory: u64 = 0
+    /// `None` when the OS lets us list the process but not inspect it (another
+    /// user's process on macOS); never an invented zero.
+    pub threads: Option<u32> = .None
+    pub cpu_ns: Option<u64> = .None
+    pub memory: Option<u64> = .None
 }
 @derive(Eq, Show, std.Json)
 pub struct ProcessReading { pub taken_ns: u64 = 0, pub processes: Vec<Process> = [] }
@@ -72,6 +80,8 @@ pub struct ProcessReading { pub taken_ns: u64 = 0, pub processes: Vec<Process> =
 pub enum GpuLoad { Ratio(f32), BusyNs(u64) }
 @derive(Eq, Show, std.Json)
 pub struct Gpu {
+    /// Identifies one GPU in a reading; F10 keeps names unique, appending an
+    /// index when a machine has two identical cards.
     pub name: str
     pub load: Option<GpuLoad> = .None
     pub memory_used: Option<u64> = .None
@@ -85,7 +95,12 @@ pub struct GpuReading { pub taken_ns: u64 = 0, pub gpus: Vec<Gpu> = [] }
 @derive(Eq, Show, std.Json)
 pub struct Temperature { pub label: str, pub celsius: f32 }
 @derive(Copy, Eq, Show, std.Json)
-pub struct Battery { pub ratio: f32, pub charging: bool, pub remaining_s: Option<u32> = .None }
+pub struct Battery {
+    pub ratio: f32
+    /// `None` when the AC state is unknown (Windows `ACLineStatus` 255).
+    pub charging: Option<bool> = .None
+    pub remaining_s: Option<u32> = .None
+}
 @derive(Eq, Show, std.Json)
 pub struct SensorReading { pub temperatures: Vec<Temperature> = [], pub battery: Option<Battery> = .None }
 

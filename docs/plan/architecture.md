@@ -33,7 +33,7 @@ Dependencies point one way: `core` <- collectors, sampler, widgets, settings <- 
 [reference/core.blood.txt](reference/core.blood.txt) was the planning source for `packages/core/core.blood`. It passed check, tests and lint during planning; F00 copied it into the package and added `@derive(std.Json)` to every reading type (and `Update`/`Metric`) so `rv.probe --json` can print them — that JSON shape is part of the frozen contract. Main points:
 
 - One `service` per metric with `read()`, failing with `CollectError`.
-- Readings hold cumulative counters and `taken_ns` from the monotonic clock.
+- Counter readings (`CpuReading`, `DiskReading`, `NetReading`, `ProcessReading`, `GpuReading`) hold `taken_ns` from the monotonic clock; pure gauges (`MemoryReading`, `VolumeReading`, `SensorReading`) carry no timestamp — the sampler stamps them in `Store.apply(update, now_ns)`.
 - `busy_ratio` and `per_second` return `None` after a counter reset, so the chart shows a gap instead of a spike.
 - `ProcessId` is pid plus start time, because the OS reuses pids.
 - `Update.Failed { metric, error }` carries a failure without stopping other metrics.

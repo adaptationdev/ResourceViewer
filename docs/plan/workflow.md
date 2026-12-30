@@ -45,12 +45,12 @@ blood build rv.probe.main --emit ir --target linux-x64 -o out\ir-linux
 blood build rv.probe.main --emit ir --target macos-arm64 -o out\ir-macos
 ```
 
-F00 puts this in `tools/verify.ps1` and `tools/verify.sh`. `out/` is ignored by git. UI features also open the app and attach a screenshot. Cross-lowering proves types and symbols only; CI proves the code runs.
+F00 puts this in `tools/verify.ps1` and `tools/verify.sh`. `out/` is ignored by git. UI features also open the app and attach a screenshot. Cross-lowering proves types and symbols only; since there is no CI, actually running on an OS is whoever runs the script there.
 
 ## Merging
 
-1. The agent rebases on `main`, verifies, pushes and opens a pull request.
-2. CI passes on Windows, Linux and macOS.
+1. The agent rebases on `main`, runs `tools/verify.ps1` (Windows) or `tools/verify.sh` (Linux/macOS) on its OS, verifies, pushes and opens a pull request.
+2. The diff shows the verify output for the agent's OS. There is no CI (removed by the owner to avoid GitHub Actions billing): reviewers rely on that output, and Linux or macOS changes need someone to run `tools/verify.sh` there.
 3. The integrator checks that only owned paths changed, then squash-merges.
 4. Other open branches rebase before their own merge.
 5. At the end of a wave the integrator runs the full app from `main`, then starts the next wave.
@@ -73,7 +73,7 @@ F01 CPU collector
 - [x] each item copied from the feature file
 
 ## Ran on
-Windows 11: yes. Linux: CI. macOS: CI.
+Windows 11: yes. Linux: not run (no CI; say who ran `tools/verify.sh`). macOS: not run.
 
 ## Integrator actions
 None
