@@ -1,0 +1,177 @@
+name: ci
+
+# Resource Viewer CI. Every pull request and every push to main runs check,
+# test, lint, builds the probe natively and runs it once, on all three target
+# operating systems. The probe's output is uploaded as an artifact so a failure
+# far from a dev machine still shows its readings.
+#
+# Blood 0.0.28 comes from the official installers, which verify the release
+# archive against SHA256SUMS.txt before extracting anything. Actions are pinned
+# by commit SHA. Windows follows Blood's own tool-windows-release.yml setup:
+# MSVC and the Windows SDK through vswhere + Enter-VsDevShell, and LLVM 21.1.8
+# provisioned with its SHA-256 checked.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  BLOOD_VERSION: "0.0.28"
+  BLOOD_TOOLCHAIN_AUTO: "1"
+  LLVM_VERSION: "21.1.8"
+  LLVM_WIN64_ARCHIVE: "clang+llvm-21.1.8-x86_64-pc-windows-msvc.tar.xz"
+  LLVM_WIN64_SHA256: "749d22f565fcd5718dbed06512572d0e5353b502c03fe1f7f17ee8b8aca21a47"
+
+jobs:
+  probe:
+    name: probe (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2025
+          - os: ubuntu-24.04
+          - os: macos-15
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      # ---- Windows: MSVC + Windows SDK, then LLVM, then Blood -----------------
+      - name: Locate MSVC & Windows 11 SDK (vswhere + Enter-VsDevShell amd64)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          Import-Module (Join-Path $vsPath "Common7\Tools\Microsoft.VisualStudio.DevShell.dll")
+          $beforePath = $env:PATH -split ';'
+          Enter-VsDevShell -VsInstallPath $vsPath -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+          $beforeSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+          foreach ($p in $beforePath) { if ($p) { [void]$beforeSet.Add($p) } }
+          foreach ($p in ($env:PATH -split ';')) {
+            if ($p -and -not $beforeSet.Contains($p)) {
+              $p | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            }
+          }
+          foreach ($v in @("INCLUDE", "LIB", "LIBPATH", "WindowsSdkDir", "WindowsSDKVersion", "VCToolsInstallDir")) {
+            $val = [System.Environment]::GetEnvironmentVariable($v)
+            if (-not [string]::IsNullOrWhiteSpace($val)) {
+              "$v=$val" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            }
+          }
+
+      - name: Provision LLVM ${{ env.LLVM_VERSION }} (verified SHA-256)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $llvmRoot = Join-Path $env:RUNNER_TEMP "llvm-$($env:LLVM_VERSION)"
+          if (Test-Path -LiteralPath $llvmRoot) { Remove-Item -LiteralPath $llvmRoot -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $llvmRoot | Out-Null
+          $archive = Join-Path $env:RUNNER_TEMP $env:LLVM_WIN64_ARCHIVE
+          $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$($env:LLVM_VERSION)/$($env:LLVM_WIN64_ARCHIVE)"
+          curl.exe -fsSL --proto '=https' --proto-redir '=https' --retry 3 --retry-delay 5 -o $archive $url
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download LLVM $($env:LLVM_VERSION)" }
+          $actualSha = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          if (-not $env:LLVM_WIN64_SHA256 -or $actualSha -ne $env:LLVM_WIN64_SHA256.ToLowerInvariant()) {
+            Remove-Item -LiteralPath $archive -Force
+            throw "LLVM $($env:LLVM_VERSION) SHA-256 mismatch: expected $($env:LLVM_WIN64_SHA256), got $actualSha"
+          }
+          tar.exe -xf $archive --strip-components=1 -C $llvmRoot
+          if ($LASTEXITCODE -ne 0) { throw "Failed to extract LLVM archive" }
+          Remove-Item -LiteralPath $archive -Force
+          (Join-Path $llvmRoot "bin") | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Install Blood (verified SHA-256 against SHA256SUMS.txt)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $installer = Join-Path $env:RUNNER_TEMP "install.ps1"
+          curl.exe -fsSL --proto '=https' --proto-redir '=https' --retry 3 -o $installer `
+            "https://raw.githubusercontent.com/anomalyco/blood/v$($env:BLOOD_VERSION)/tools/install/install.ps1"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download install.ps1" }
+          pwsh -File $installer -Version $env:BLOOD_VERSION -NoPathUpdate
+          if ($LASTEXITCODE -ne 0) { throw "Blood installer failed" }
+          "$env:LOCALAPPDATA\Programs\Blood\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      # ---- Linux: Clang 19+ for pkg/ui's C23 sources, then Blood --------------
+      - name: Install Clang 19 and lld
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get update -y
+          wget -q https://apt.llvm.org/llvm.sh
+          chmod +x llvm.sh
+          sudo ./llvm.sh 19
+          sudo apt-get install -y lld-19
+          echo "/usr/lib/llvm-19/bin" >> "$GITHUB_PATH"
+
+      - name: Install Blood (verified SHA-256 against SHA256SUMS.txt)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 \
+            -o llvm-install.sh \
+            "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh"
+          sh llvm-install.sh --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      # ---- macOS: Xcode Command Line Tools are on the runner, then Blood ------
+      - name: Install Blood (verified SHA-256 against SHA256SUMS.txt)
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 \
+            -o install.sh \
+            "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh"
+          sh install.sh --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      # ---- The same verification as tools/verify, natively ---------------------
+      - name: blood --version
+        run: blood --version
+
+      - name: blood check
+        run: blood check
+
+      - name: blood test
+        run: blood test
+
+      - name: blood lint
+        run: blood lint
+
+      - name: Build the probe
+        run: blood build rv.probe.main -o out/probe${{ runner.os == 'Windows' && '.exe' || '' }}
+
+      - name: Run the probe once
+        if: runner.os != 'Windows'
+        run: |
+          set -euo pipefail
+          ./out/probe --once | tee probe-output.txt
+
+      - name: Run the probe once
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          .\out\probe.exe --once > probe-output.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Content probe-output.txt
+
+      - name: Upload the probe output
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: probe-output-${{ matrix.os }}
+          path: probe-output.txt
+          if-no-files-found: error
