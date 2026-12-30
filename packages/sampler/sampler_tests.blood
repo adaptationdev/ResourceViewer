@@ -1,5 +1,126 @@
 namespace rv.sampler
 
+// Fake collectors. Names and counters are made up. One layer fails, one blocks,
+// and one reports the metric unsupported. The rest return at once.
+
+layer QuietCpu: rv.core.Cpu {
+    fn read() -> rv.core.CpuReading fails { rv.core.CollectError } {
+        rv.core.CpuReading { taken_ns: 1, cores: [rv.core.CoreTicks { busy: 1, total: 4 }] }
+    }
+}
+
+service CpuProbe { fn reads() -> u64 }
+
+layer ProbeCpu(): rv.core.Cpu, CpuProbe {
+    let hits: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn read() -> rv.core.CpuReading fails { rv.core.CollectError } {
+        let _ = hits.fetch_add(1, .Release)
+        rv.core.CpuReading { taken_ns: 1, cores: [rv.core.CoreTicks { busy: 1, total: 4 }] }
+    }
+    fn reads() -> u64 { hits.load(.Acquire) }
+}
+
+layer QuietMemory: rv.core.Memory {
+    fn read() -> rv.core.MemoryReading fails { rv.core.CollectError } {
+        rv.core.MemoryReading { total: 100, available: 40 }
+    }
+}
+
+layer QuietDisk: rv.core.Disk {
+    fn read() -> rv.core.DiskReading fails { rv.core.CollectError } {
+        rv.core.DiskReading { taken_ns: 1, devices: [rv.core.DiskCounters { name: "disk-a", read_bytes: 10, write_bytes: 10 }] }
+    }
+}
+
+fn disk_pause() -> bool needs { std.tasks.Tasks } {
+    try { std.tasks.sleep(std.time.millis(400))?; true } catch { std.tasks.Cancelled => false }
+}
+
+layer SlowDisk: rv.core.Disk needs { std.tasks.Tasks } {
+    fn read() -> rv.core.DiskReading fails { rv.core.CollectError } {
+        let _paused = disk_pause()
+        rv.core.DiskReading { taken_ns: 1, devices: [rv.core.DiskCounters { name: "disk-a", read_bytes: 10, write_bytes: 10 }] }
+    }
+}
+
+layer FailNet: rv.core.Net {
+    fn read() -> rv.core.NetReading fails { rv.core.CollectError } {
+        fail .Os { code: 1 }
+    }
+}
+
+layer QuietNet: rv.core.Net {
+    fn read() -> rv.core.NetReading fails { rv.core.CollectError } {
+        rv.core.NetReading { taken_ns: 1, interfaces: [rv.core.NetCounters { name: "nic-a", rx_bytes: 10, tx_bytes: 10 }] }
+    }
+}
+
+layer QuietProcesses: rv.core.Processes {
+    fn read() -> rv.core.ProcessReading fails { rv.core.CollectError } {
+        rv.core.ProcessReading {
+            taken_ns: 1,
+            processes: [rv.core.Process { id: rv.core.ProcessId { pid: 7, start_us: 100 }, name: "proc-a", cpu_ns: .Some(10) }],
+        }
+    }
+}
+
+layer QuietGpus: rv.core.Gpus {
+    fn read() -> rv.core.GpuReading fails { rv.core.CollectError } {
+        rv.core.GpuReading { taken_ns: 1, gpus: [rv.core.Gpu { name: "gpu-a", load: .Some(.Ratio(0.25)) }] }
+    }
+}
+
+layer UnsupportedGpus: rv.core.Gpus {
+    fn read() -> rv.core.GpuReading fails { rv.core.CollectError } {
+        fail .Unsupported
+    }
+}
+
+layer QuietVolumes: rv.core.Volumes {
+    fn read() -> rv.core.VolumeReading fails { rv.core.CollectError } {
+        rv.core.VolumeReading { volumes: [rv.core.Volume { mount: "vol-a", filesystem: "test", total: 100, available: 25 }] }
+    }
+}
+
+layer QuietSensors: rv.core.Sensors {
+    fn read() -> rv.core.SensorReading fails { rv.core.CollectError } {
+        rv.core.SensorReading {
+            temperatures: [rv.core.Temperature { label: "temp-a", celsius: 40.0 }],
+            battery: .Some(rv.core.Battery { ratio: 0.5 }),
+        }
+    }
+}
+
+layer QuietCollectors = { QuietCpu, QuietMemory, QuietDisk, QuietNet, QuietProcesses, QuietGpus, QuietVolumes, QuietSensors }
+
+fn cfg_ms(fast_ms: u64, medium_ms: u64, slow_ms: u64) -> Config {
+    Config { fast_ms, medium_ms, slow_ms, paused: false }
+}
+
+fn disk_update(name: str, read_bytes: u64, write_bytes: u64, taken_ns: u64) -> rv.core.Update {
+    .Disk(rv.core.DiskReading {
+        taken_ns,
+        devices: [rv.core.DiskCounters { name: name.clone(), read_bytes, write_bytes }],
+    })
+}
+
+fn history_sane(h: History) -> bool {
+    let n = History.len(h)
+    if n == 0 { return true }
+    let pts = History.downsample(h, n)
+    for p in pts.view_of() {
+        if p is .Some(v) {
+            if !std.f32.is_finite(v) || v < 0.0 { return false }
+        }
+    }
+    true
+}
+
+fn mix(bits: u64) -> u64 {
+    let mixed = bits.wrapping_add(0x9E3779B97F4A7C15)
+    mixed.rotate_left(7) ^ mixed.rotate_right(17)
+}
+
 test "history keeps its capacity and reports the last point" {
     let h = History.with_capacity(3)
     History.push(mut h, .Some(1.0))
@@ -8,6 +129,11 @@ test "history keeps its capacity and reports the last point" {
     History.push(mut h, .Some(4.0))
     assert History.len(h) == 3
     assert History.last(h) == .Some(4.0)
+    let ordered = History.downsample(h, 3)
+    assert ordered.len() == 3
+    assert ordered[0] == .Some(2.0)
+    assert ordered[1] == .Some(3.0)
+    assert ordered[2] == .Some(4.0)
 }
 
 test "downsample keeps the minimum, maximum and newest point" {
@@ -27,11 +153,518 @@ test "downsample keeps the minimum, maximum and newest point" {
         if p == .Some(42.0) { has_last = true }
     }
     assert has_min && has_max && has_last
+    assert History.downsample(h, 0).len() == 0
+    let only = History.downsample(h, 1)
+    assert only.len() == 1
+    assert only[0] == .Some(42.0)
 }
 
-test "store stub stays loading" {
+test "downsample after the ring wraps still keeps both extremes" {
+    let h = History.with_capacity(8)
+    for i in 0..20 {
+        let point: Option<f32> = if i == 14 { .Some(-2.0) } else if i == 17 { .Some(50.0) } else { .Some(i.to_f32()) }
+        History.push(mut h, point)
+    }
+    assert History.len(h) == 8
+    let out = History.downsample(h, 4)
+    assert out.len() <= 4
+    let has_min = false
+    let has_max = false
+    for p in out.view_of() {
+        if p == .Some(-2.0) { has_min = true }
+        if p == .Some(50.0) { has_max = true }
+    }
+    assert has_min && has_max
+}
+
+test "a full ring stops allocating" {
+    let h = History.with_capacity(600)
+    for i in 0..600 {
+        History.push(mut h, .Some(i.to_f32()))
+    }
+    History.push(mut h, .Some(1.0))
+    let allocs = std.perf.heap_allocs()
+    let bytes = std.perf.heap_bytes()
+    for i in 0..50 {
+        History.push(mut h, .Some(i.to_f32()))
+    }
+    assert std.perf.heap_allocs() == allocs
+    assert std.perf.heap_bytes() == bytes
+    assert History.len(h) == 600
+}
+
+test "a full memory series stops allocating" {
+    let s = Store.with_config(cfg_ms(1000, 2000, 10000))
+    for i in 0..601 {
+        let reading = rv.core.MemoryReading { total: 100, available: 40 }
+        Store.apply(mut s, .Memory(reading), i * 1_000_000_000)
+    }
+    let allocs = std.perf.heap_allocs()
+    let bytes = std.perf.heap_bytes()
+    for i in 0..40 {
+        let reading = rv.core.MemoryReading { total: 100, available: 40 }
+        Store.apply(mut s, .Memory(reading), (700 + i) * 1_000_000_000)
+    }
+    assert std.perf.heap_allocs() == allocs
+    assert std.perf.heap_bytes() == bytes
+    assert History.len(Store.memory_history(s)) == 600
+}
+
+test "deadlines skip a late sample instead of bursting" {
+    let (same, missed_early) = advance_deadline(1_000, 500, 100)
+    assert same == 1_000
+    assert missed_early == false
+    let (next, missed) = advance_deadline(0, 5_000_000_000, 1_000_000_000)
+    assert missed
+    assert next == 6_000_000_000
+    assert schedule_next(0, 5_000_000_000, 1_000_000_000, .None) == 6_000_000_000
+    assert schedule_next(0, 1_000, 1_000_000_000, .Some(.Unsupported)) == 60_000_000_000 + 1_000
+}
+
+test "counter steps stay finite and never go negative" {
+    assert counter_step(100, 10, 0, 1_000_000_000, 1_000_000_000) is .Gap
+    assert counter_step(10, 100, 5_000_000_000, 1_000_000_000, 1_000_000_000) is .Gap
+    assert counter_step(10, 100, 0, 5_000_000_000, 1_000_000_000) is .Gap
+    assert counter_step(0, 100, 0, 1_000, 1_000_000_000) is .Hold
+    let state: u64 = 0x1234_5678_9ABC
+    let i: u64 = 0
+    while i < 64 {
+        state = mix(state)
+        let prev = state
+        state = mix(state)
+        let next = state
+        state = mix(state)
+        let prev_ns = state % 5_000_000_000
+        state = mix(state)
+        let next_ns = state % 5_000_000_000
+        let step = counter_step(prev, next, prev_ns, next_ns, 1_000_000_000)
+        if step is .Point { value } {
+            assert std.f32.is_finite(value)
+            assert value >= 0.0
+        }
+        i += 1
+    }
+}
+
+test "a failed metric is unavailable and the others stay loading" {
     let s = Store.new()
     Store.apply(mut s, .Failed { metric: .Cpu, error: .Unsupported }, 0)
-    assert Store.cpu(s) is .Loading
+    assert Store.cpu(s) is .Unavailable { reason: .Unsupported }
     assert Store.sensors(s) is .Loading
+    assert Store.last_error(s, .Cpu) == .Some(.Unsupported)
+    assert Store.last_error(s, .Sensors) == .None
+    assert Store.core_count(s) == 0
+}
+
+test "cpu rates, staleness and core count" {
+    let s = Store.with_config(cfg_ms(1000, 2000, 10000))
+    let first = rv.core.CpuReading {
+        taken_ns: 0,
+        cores: [rv.core.CoreTicks { busy: 0, total: 0 }, rv.core.CoreTicks { busy: 0, total: 0 }],
+    }
+    Store.apply(mut s, .Cpu(first), 0)
+    assert Store.cpu(s) is .Ready { .. }
+    assert Store.core_count(s) == 2
+    assert History.len(Store.cpu_history(s)) == 0
+    let second = rv.core.CpuReading {
+        taken_ns: 1_000_000_000,
+        cores: [rv.core.CoreTicks { busy: 50, total: 100 }, rv.core.CoreTicks { busy: 25, total: 100 }],
+    }
+    Store.apply(mut s, .Cpu(second), 1_000_000_000)
+    assert History.last(Store.cpu_history(s)) == .Some(0.375)
+    assert History.last(Store.core_history(s, 0) ?? History.with_capacity(0)) == .Some(0.5)
+    Store.tick(mut s, 4_000_000_000)
+    assert Store.cpu(s) is .Ready { .. }
+    Store.tick(mut s, 4_000_000_001)
+    assert Store.cpu(s) is .Stale { last_ok_s: 1 }
+    Store.apply(mut s, .Failed { metric: .Cpu, error: .Denied }, 4_000_000_001)
+    assert Store.core_count(s) == 2
+    assert Store.cpu(s) is .Unavailable { reason: .Denied }
+    Store.tick(mut s, 60_000_000_000)
+    assert Store.cpu(s) is .Unavailable { reason: .Denied }
+}
+
+test "disk and network rates ignore resets, renames and clock gaps" {
+    let s = Store.with_config(cfg_ms(1000, 2000, 10000))
+    Store.apply(mut s, disk_update("disk-a", 1_000, 1_000, 0), 0)
+    Store.apply(mut s, disk_update("disk-a", 3_000, 1_000, 1_000_000_000), 1_000_000_000)
+    let read_h = Store.disk_read_history(s, "disk-a") ?? History.with_capacity(0)
+    let write_h = Store.disk_write_history(s, "disk-a") ?? History.with_capacity(0)
+    assert History.last(read_h) == .Some(2000.0)
+    assert History.last(write_h) == .Some(0.0)
+    Store.apply(mut s, disk_update("disk-a", 100, 1_000, 2_000_000_000), 2_000_000_000)
+    let reset_h = Store.disk_read_history(s, "disk-a") ?? History.with_capacity(0)
+    assert History.last(reset_h) == .None
+    assert history_sane(reset_h)
+    Store.apply(mut s, disk_update("disk-b", 10, 10, 3_000_000_000), 3_000_000_000)
+    let renamed = Store.disk_read_history(s, "disk-b") ?? History.with_capacity(0)
+    assert History.len(renamed) == 0
+    let kept = Store.disk_read_history(s, "disk-a") ?? History.with_capacity(0)
+    assert History.last(kept) == .None
+    let vanish_at = 2_000_000_000 + 600_000_000_000
+    Store.apply(mut s, disk_update("disk-b", 20, 10, vanish_at), vanish_at)
+    assert Store.disk_read_history(s, "disk-a") is .Some(_)
+    Store.apply(mut s, disk_update("disk-b", 30, 10, vanish_at + 1), vanish_at + 1)
+    assert Store.disk_read_history(s, "disk-a") is .None
+    Store.apply(mut s, disk_update("disk-b", 30, 10, vanish_at + 1_000_000_000), vanish_at + 1_000_000_000)
+    Store.apply(mut s, disk_update("disk-b", 4_000, 10, vanish_at + 31_000_000_000), vanish_at + 31_000_000_000)
+    let gapped = Store.disk_read_history(s, "disk-b") ?? History.with_capacity(0)
+    assert History.last(gapped) == .None
+    assert History.len(gapped) <= 4
+    assert history_sane(gapped)
+
+    Store.apply(mut s, .Net(rv.core.NetReading {
+        taken_ns: 0,
+        interfaces: [rv.core.NetCounters { name: "nic-a", rx_bytes: 1_000, tx_bytes: 2_000 }],
+    }), 0)
+    Store.apply(mut s, .Net(rv.core.NetReading {
+        taken_ns: 1_000_000_000,
+        interfaces: [rv.core.NetCounters { name: "nic-a", rx_bytes: 5_000, tx_bytes: 2_000 }],
+    }), 1_000_000_000)
+    let rx = Store.net_rx_history(s, "nic-a") ?? History.with_capacity(0)
+    assert History.last(rx) == .Some(4000.0)
+    assert history_sane(rx)
+}
+
+test "gauges drained together make no gap" {
+    let s = Store.new()
+    let reading = rv.core.MemoryReading { total: 100, available: 40 }
+    Store.apply(mut s, .Memory(reading), 1_000_000_000)
+    // The UI was busy: two queued readings are applied at the same moment.
+    Store.apply(mut s, .Memory(reading), 3_000_000_000)
+    Store.apply(mut s, .Memory(reading), 3_000_000_000)
+    let h = Store.memory_history(s)
+    let points = History.downsample(h, 600)
+    assert points.len() == 3
+    for p in points { assert p is .Some(_) }
+}
+
+test "one missed tick still gives a rate" {
+    let s = Store.new()
+    Store.apply(mut s, disk_update("disk-a", 0, 0, 0), 0)
+    Store.apply(mut s, disk_update("disk-a", 4_200, 0, 2_100_000_000), 2_100_000_000)
+    let h = Store.disk_read_history(s, "disk-a") ?? History.with_capacity(0)
+    assert History.last(h) == .Some(2000.0)
+}
+
+test "a device swapped under the same name does not spike" {
+    let s = Store.new()
+    Store.apply(mut s, disk_update("disk-a", 0, 0, 0), 0)
+    Store.apply(mut s, disk_update("disk-a", 100, 0, 1_000_000_000), 1_000_000_000)
+    Store.apply(mut s, disk_update("disk-b", 0, 0, 2_000_000_000), 2_000_000_000)
+    // Another disk, with a large counter, now answers to the old name.
+    Store.apply(mut s, disk_update("disk-a", 900_000_000_000, 0, 3_000_000_000), 3_000_000_000)
+    Store.apply(mut s, disk_update("disk-a", 900_000_000_050, 0, 4_000_000_000), 4_000_000_000)
+    let h = Store.disk_read_history(s, "disk-a") ?? History.with_capacity(0)
+    let points = History.downsample(h, 600)
+    assert points.len() == 4
+    assert points[0] == .Some(100.0)
+    assert points[1] == .None
+    assert points[2] == .None
+    assert points[3] == .Some(50.0)
+}
+
+test "a core count change restarts the cpu total" {
+    let s = Store.new()
+    let tick = rv.core.CoreTicks { busy: 10, total: 100 }
+    let next = rv.core.CoreTicks { busy: 20, total: 200 }
+    Store.apply(mut s, .Cpu(rv.core.CpuReading { taken_ns: 1_000_000_000, cores: [tick] }), 1_000_000_000)
+    Store.apply(mut s, .Cpu(rv.core.CpuReading { taken_ns: 2_000_000_000, cores: [next] }), 2_000_000_000)
+    assert History.last(Store.cpu_history(s)) == .Some(0.1)
+    let added = rv.core.CoreTicks { busy: 9_000, total: 9_000 }
+    Store.apply(mut s, .Cpu(rv.core.CpuReading { taken_ns: 3_000_000_000, cores: [next, added] }), 3_000_000_000)
+    assert History.len(Store.cpu_history(s)) == 2
+    assert History.last(Store.cpu_history(s)) == .None
+}
+
+fn within(h: History, most: f32) -> bool {
+    for p in History.downsample(h, 600) {
+        if p is .Some(v) && !(v >= 0.0 && v <= most) { return false }
+    }
+    true
+}
+
+test "random resets, swaps and clock jumps stay within the true rate" {
+    // The devices never move more than 1000 bytes a second and the process never
+    // uses more than one core, so any larger point is a spike.
+    let points: u64 = 0
+    for seed in 1..21 {
+        let s = Store.new()
+        let rng = mix(seed)
+        let now: u64 = 100_000_000_000_000
+        let bytes: u64 = 5_000_000
+        let cpu: u64 = 5_000_000
+        let id = rv.core.ProcessId { pid: 7, start_us: 100 }
+        for _step in 0..200 {
+            rng = mix(rng.wrapping_mul(0x2545F4914F6CDD1D))
+            let event = rng % 16
+            let ms = 700 + (rng >> 8) % 600
+            now += ms * 1_000_000
+            bytes += (rng >> 20) % (ms + 1)
+            cpu += (rng >> 24) % (ms * 1_000_000 + 1)
+            if event == 0 { bytes = (rng >> 32) % 1_000; cpu = 0 }
+            if event == 1 { now += 40_000_000_000 }
+            if event == 2 { now -= 30_000_000_000 }
+            let gone = event == 3
+            if gone { bytes = 1_000_000_000_000 + (rng >> 32) }
+            let name = if gone { "disk-b" } else { "disk-a" }
+            Store.apply(mut s, disk_update(name, bytes, bytes, now), now)
+            Store.apply(mut s, .Net(rv.core.NetReading {
+                taken_ns: now,
+                interfaces: if gone { [] } else { [rv.core.NetCounters { name: "nic-a", rx_bytes: bytes, tx_bytes: bytes }] },
+            }), now)
+            Store.apply(mut s, .Processes(rv.core.ProcessReading {
+                taken_ns: now,
+                processes: if gone { [] } else { [rv.core.Process { id, name: "proc-a", cpu_ns: .Some(cpu) }] },
+            }), now)
+            Store.apply(mut s, .Cpu(rv.core.CpuReading {
+                taken_ns: now,
+                cores: [rv.core.CoreTicks { busy: cpu, total: now }],
+            }), now)
+        }
+        let disk = Store.disk_read_history(s, "disk-a") ?? History.with_capacity(0)
+        points += History.len(disk)
+        assert within(disk, 1000.1)
+        assert within(Store.net_tx_history(s, "nic-a") ?? History.with_capacity(0), 1000.1)
+        assert within(Store.process_cpu_history(s, id) ?? History.with_capacity(0), 1.0001)
+        assert within(Store.cpu_history(s), 1.0)
+    }
+    assert points > 2_000
+}
+
+test "process cpu is one core and a reused pid does not pair" {
+    let s = Store.with_config(cfg_ms(1000, 2000, 10000))
+    let id = rv.core.ProcessId { pid: 7, start_us: 100 }
+    let reused = rv.core.ProcessId { pid: 7, start_us: 900 }
+    Store.apply(mut s, .Processes(rv.core.ProcessReading {
+        taken_ns: 0,
+        processes: [rv.core.Process { id, name: "proc-a", cpu_ns: .Some(1_000) }],
+    }), 0)
+    Store.apply(mut s, .Processes(rv.core.ProcessReading {
+        taken_ns: 2_000_000_000,
+        processes: [rv.core.Process { id, name: "proc-a", cpu_ns: .Some(1_000 + 2_000_000_000) }],
+    }), 2_000_000_000)
+    let cpu_h = Store.process_cpu_history(s, id) ?? History.with_capacity(0)
+    assert History.last(cpu_h) == .Some(1.0)
+    assert history_sane(cpu_h)
+    Store.apply(mut s, .Processes(rv.core.ProcessReading {
+        taken_ns: 4_000_000_000,
+        processes: [rv.core.Process { id: reused, name: "proc-a", cpu_ns: .Some(50) }],
+    }), 4_000_000_000)
+    let fresh = Store.process_cpu_history(s, reused) ?? History.with_capacity(0)
+    assert History.len(fresh) == 0
+    let old = Store.process_cpu_history(s, id) ?? History.with_capacity(0)
+    assert History.last(old) == .None
+}
+
+test "gpu, volume, temperature and battery series" {
+    let s = Store.with_config(cfg_ms(1000, 2000, 10000))
+    Store.apply(mut s, .Memory(rv.core.MemoryReading { total: 0, available: 0 }), 0)
+    assert History.last(Store.memory_history(s)) == .None
+    Store.apply(mut s, .Memory(rv.core.MemoryReading { total: 100, available: 40 }), 1_000_000_000)
+    assert History.last(Store.memory_history(s)) == .Some(0.6)
+    Store.apply(mut s, .Gpus(rv.core.GpuReading {
+        taken_ns: 0,
+        gpus: [rv.core.Gpu { name: "gpu-a", load: .Some(.Ratio(0.25)) }],
+    }), 0)
+    let ratio_h = Store.gpu_history(s, "gpu-a") ?? History.with_capacity(0)
+    assert History.last(ratio_h) == .Some(0.25)
+    Store.apply(mut s, .Gpus(rv.core.GpuReading {
+        taken_ns: 2_000_000_000,
+        gpus: [rv.core.Gpu { name: "gpu-a", load: .Some(.BusyNs(1_000)) }],
+    }), 2_000_000_000)
+    Store.apply(mut s, .Gpus(rv.core.GpuReading {
+        taken_ns: 4_000_000_000,
+        gpus: [rv.core.Gpu { name: "gpu-a", load: .Some(.BusyNs(1_000 + 1_000_000_000)) }],
+    }), 4_000_000_000)
+    let busy_h = Store.gpu_history(s, "gpu-a") ?? History.with_capacity(0)
+    assert History.last(busy_h) == .Some(0.5)
+    assert history_sane(busy_h)
+    Store.apply(mut s, .Volumes(rv.core.VolumeReading {
+        volumes: [rv.core.Volume { mount: "vol-a", filesystem: "test", total: 100, available: 25 }],
+    }), 0)
+    let vol_h = Store.volume_history(s, "vol-a") ?? History.with_capacity(0)
+    assert History.last(vol_h) == .Some(0.75)
+    Store.apply(mut s, .Sensors(rv.core.SensorReading {
+        temperatures: [rv.core.Temperature { label: "temp-a", celsius: -3.5 }],
+        battery: .Some(rv.core.Battery { ratio: -1.0 }),
+    }), 0)
+    let temp_h = Store.temperature_history(s, "temp-a") ?? History.with_capacity(0)
+    assert History.last(temp_h) == .Some(-3.5)
+    assert History.last(Store.battery_history(s)) == .None
+    Store.apply(mut s, .Sensors(rv.core.SensorReading {
+        temperatures: [rv.core.Temperature { label: "temp-a", celsius: -3.5 }],
+        battery: .Some(rv.core.Battery { ratio: 0.5 }),
+    }), 10_000_000_000)
+    assert History.last(Store.battery_history(s)) == .Some(0.5)
+}
+
+test "a pause leaves one gap instead of replaying missed ticks" {
+    let s = Store.with_config(cfg_ms(1000, 2000, 10000))
+    Store.apply(mut s, disk_update("disk-a", 0, 0, 0), 0)
+    Store.apply(mut s, disk_update("disk-a", 1_000, 0, 1_000_000_000), 1_000_000_000)
+    Store.apply(mut s, disk_update("disk-a", 1_500, 0, 31_000_000_000), 31_000_000_000)
+    let h = Store.disk_read_history(s, "disk-a") ?? History.with_capacity(0)
+    assert History.len(h) == 2
+    assert History.last(h) == .None
+    assert history_sane(h)
+}
+
+fn run_for(cfg: Config, pause: std.sync.Atomic<bool>, stop: std.sync.Atomic<bool>, ch: std.sync.Channel<rv.core.Update>, pausable: bool) needs {
+    std.tasks.Tasks
+    std.sys.Clock
+    rv.core.Cpu
+    rv.core.Memory
+    rv.core.Disk
+    rv.core.Volumes
+    rv.core.Net
+    rv.core.Processes
+    rv.core.Gpus
+    rv.core.Sensors
+} {
+    let out = ch.sink()
+    if pausable {
+        run_lanes_pausable(cfg, pause, move out, stop)
+    } else {
+        run_lanes(cfg, move out, stop)
+    }
+}
+
+fn count_cpu(move item: rv.core.Update, mut cpus: u64) {
+    if item is .Cpu(_) { cpus += 1 }
+}
+
+@timeout(ms: 3000)
+test "lanes stop within 300 ms and do not spin" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, QuietCollectors } {
+        let ch = std.sync.Channel.new<rv.core.Update>(64)
+        let stop = std.sync.Atomic.new(false)
+        let pause = std.sync.Atomic.new(false)
+        let cfg = cfg_ms(60_000, 60_000, 60_000)
+        scope {
+            let lanes = fork { run_for(cfg, pause, stop, ch, false) }
+            let cpus: u64 = 0
+            let saw = try {
+                let item = ch.recv()?
+                count_cpu(move item, mut cpus)
+                true
+            } catch { std.sync.ChannelClosed => false }
+            if saw {
+                while true {
+                    match move ch.try_recv() {
+                        .Ok(item) => count_cpu(move item, mut cpus)
+                        .Err(_) => break
+                    }
+                }
+            }
+            assert saw
+            assert cpus <= 2
+            let started = std.perf.now_ns()
+            stop.store(true, .Release)
+            std.tasks.Task.join_ok(move lanes)
+            assert std.perf.now_ns().saturating_sub(started) < 300_000_000
+        }
+        std.sync.Channel.release(move ch)
+    }
+}
+
+@timeout(ms: 4000)
+test "a slow or failing collector does not stall another lane" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, QuietCpu, QuietMemory, SlowDisk, FailNet, QuietProcesses, UnsupportedGpus, QuietVolumes, QuietSensors } {
+        let ch = std.sync.Channel.new<rv.core.Update>(256)
+        let stop = std.sync.Atomic.new(false)
+        let pause = std.sync.Atomic.new(false)
+        let cfg = cfg_ms(40, 40, 10_000)
+        scope {
+            let lanes = fork { run_for(cfg, pause, stop, ch, false) }
+            let cpus_before: u64 = 0
+            let nets: u64 = 0
+            let gpus: u64 = 0
+            let disks: u64 = 0
+            let saw_disk = false
+            let started = std.perf.now_ns()
+            while std.perf.now_ns().saturating_sub(started) < 900_000_000 {
+                let got = ch.recv_timeout(5_000_000)
+                match move got {
+                    .Ok(item) => match item {
+                        .Cpu(_) => if !saw_disk { cpus_before += 1 }
+                        .Disk(_) => { saw_disk = true; disks += 1 }
+                        .Failed { metric: .Net, .. } => nets += 1
+                        .Failed { metric: .Gpus, .. } => gpus += 1
+                        _ => ()
+                    }
+                    .Err(.Timeout) => if saw_disk && cpus_before >= 3 && nets >= 2 { break }
+                    .Err(.Closed) => break
+                }
+            }
+            stop.store(true, .Release)
+            std.tasks.Task.join_ok(move lanes)
+            assert cpus_before >= 3
+            assert saw_disk
+            assert disks <= 3
+            assert nets >= 2
+            assert gpus == 1
+        }
+        std.sync.Channel.release(move ch)
+    }
+}
+
+@timeout(ms: 3000)
+test "pause holds samples until it is cleared" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, QuietCollectors } {
+        let ch = std.sync.Channel.new<rv.core.Update>(64)
+        let stop = std.sync.Atomic.new(false)
+        let pause = std.sync.Atomic.new(true)
+        let cfg = cfg_ms(40, 40, 40)
+        scope {
+            let lanes = fork { run_for(cfg, pause, stop, ch, true) }
+            let held = ch.recv_timeout(150_000_000)
+            assert held is .Err(.Timeout)
+            pause.store(false, .Release)
+            let cpus: u64 = 0
+            let started = std.perf.now_ns()
+            while cpus == 0 && std.perf.now_ns().saturating_sub(started) < 500_000_000 {
+                let got = ch.recv_timeout(50_000_000)
+                match move got {
+                    .Ok(item) => if item is .Cpu(_) { cpus += 1 }
+                    .Err(.Timeout) => ()
+                    .Err(.Closed) => break
+                }
+            }
+            stop.store(true, .Release)
+            std.tasks.Task.join_ok(move lanes)
+            assert cpus >= 1
+        }
+        std.sync.Channel.release(move ch)
+    }
+}
+
+@timeout(ms: 3000)
+test "a full channel drops the new reading" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, ProbeCpu, QuietMemory, QuietDisk, QuietNet, QuietProcesses, QuietGpus, QuietVolumes, QuietSensors } {
+        let ch = std.sync.Channel.new<rv.core.Update>(1)
+        let planted = ch.try_send(.Failed { metric: .Sensors, error: .Unsupported })
+        assert planted is .Ok(_)
+        let stop = std.sync.Atomic.new(false)
+        let pause = std.sync.Atomic.new(false)
+        let cfg = cfg_ms(20, 20, 20)
+        scope {
+            let lanes = fork { run_for(cfg, pause, stop, ch, false) }
+            let started = std.perf.now_ns()
+            while CpuProbe.reads() < 3 && std.perf.now_ns().saturating_sub(started) < 500_000_000 {}
+            // Reads go on while nobody drains the channel.
+            assert CpuProbe.reads() >= 3
+            let stopping = std.perf.now_ns()
+            stop.store(true, .Release)
+            std.tasks.Task.join_ok(move lanes)
+            assert std.perf.now_ns().saturating_sub(stopping) < 300_000_000
+        }
+        assert std.sync.Channel.len(ch) == 1
+        let kept = match ch.try_recv() {
+            .Ok(.Failed { metric: .Sensors, error: .Unsupported }) => true
+            _ => false
+        }
+        assert kept
+        std.sync.Channel.release(move ch)
+    }
 }

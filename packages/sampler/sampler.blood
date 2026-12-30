@@ -1,5 +1,19 @@
 namespace rv.sampler
 
+/// How many updates a UI channel should hold. Lanes use `try_send` and drop the
+/// new reading when the channel is full, so a slow frame never blocks a collector.
+pub const UPDATE_CHANNEL_CAP: u64 = 64
+
+const HISTORY_CAP: u64 = 600
+const SLICE_NS: u64 = 200_000_000
+const UNSUPPORTED_NS: u64 = 60_000_000_000
+const VANISH_NS: u64 = 600_000_000_000
+const STALE_TICKS: u64 = 3
+/// Longer than this between samples is a gap. Three, not two: one late or
+/// dropped tick is about two intervals, and its average rate is still true.
+const GAP_TICKS: u64 = 3
+const MIN_INTERVAL_MS: u64 = 1
+
 /// Lane intervals and the pause switch. Fast: CPU, memory, disk, network.
 /// Medium: processes, GPU. Slow: volumes, sensors.
 @derive(Copy, Eq, Show)
@@ -11,7 +25,9 @@ pub struct Config {
 }
 
 /// What a view can show for one metric: still loading, a value, the reason it is
-/// unavailable, or a value that has gone stale.
+/// unavailable, or a value that has gone stale. After a failed read the metric is
+/// `Unavailable` until a read works again. `last_ok_s` is in whole seconds on the
+/// clock passed to `Store.apply` as `now_ns`, not an age.
 @derive(Copy)
 pub enum Reading<T> {
     Loading
@@ -20,28 +36,56 @@ pub enum Reading<T> {
     Stale { last_ok_s: u64 }
 }
 
-/// Fixed-capacity series of optional points; `None` marks a gap. F00 ships a
-/// simple capped `Vec`; F06 turns it into the real ring buffer.
-pub struct History { priv points: Vec<Option<f32>> = [], priv capacity: u64 = 600 }
+/// Fixed ring of optional points. `None` is a gap. `push` is O(1) and stops
+/// allocating once `capacity` points have been stored.
+pub struct History {
+    priv points: Vec<Option<f32>> = []
+    priv capacity: u64 = 600
+    priv start: u64 = 0
+    priv count: u64 = 0
+}
 
 pub fn History.with_capacity(capacity: u64) -> History {
-    History { points: Vec.with_capacity<Option<f32>>(capacity), capacity }
-}
-
-/// Appends one point, dropping the oldest when full. F06 makes this O(1).
-pub fn History.push(mut h: History, point: Option<f32>) {
-    if h.points.len() >= h.capacity {
-        let _ = h.points.remove(0) ?? .None
+    History {
+        points: Vec.with_capacity<Option<f32>>(capacity),
+        capacity,
+        start: 0,
+        count: 0,
     }
-    h.points.push(point)
 }
 
-pub fn History.len(h: History) -> u64 { h.points.len() }
+/// Appends one point, overwriting the oldest when the ring is full.
+pub fn History.push(mut h: History, point: Option<f32>) {
+    if h.capacity == 0 { return }
+    if h.count < h.capacity {
+        h.points.push(point)
+        h.count += 1
+        return
+    }
+    h.points[h.start] = point
+    h.start += 1
+    if h.start == h.capacity { h.start = 0 }
+}
+
+pub fn History.len(h: History) -> u64 { h.count }
 
 /// The newest point, or `None` when the series is empty.
 pub fn History.last(h: History) -> Option<f32> {
-    if h.points.len() == 0 { return .None }
-    h.points[h.points.len() - 1]
+    if h.count == 0 { return .None }
+    History.point_at(h, h.count - 1)
+}
+
+fn History.point_at(h: History, i: u64) -> Option<f32> {
+    let idx = h.start + i
+    if idx >= h.capacity { h.points[idx - h.capacity] } else { h.points[idx] }
+}
+
+fn History.ordered(h: History) -> Vec<Option<f32>> {
+    let out = Vec.with_capacity<Option<f32>>(h.count)
+    for i in 0..h.count {
+        out.push(History.point_at(h, i))
+    }
+    out
 }
 
 /// At most `max_points` points in order, always keeping the running minimum and
@@ -49,9 +93,9 @@ pub fn History.last(h: History) -> Option<f32> {
 /// first and last point survive too; with fewer than four slots the stride
 /// alone decides, because the extremes cannot all fit.
 pub fn History.downsample(h: History, max_points: u64) -> Vec<Option<f32>> {
-    let n = h.points.len()
+    let n = h.count
     if max_points == 0 { return [] }
-    if n <= max_points { return h.points.clone() }
+    if n <= max_points { return History.ordered(h) }
     let picked = std.Set.new<u64>()
     if max_points >= 4 {
         // The ends, the running minimum and the maximum, then an even stride
@@ -64,7 +108,7 @@ pub fn History.downsample(h: History, max_points: u64) -> Vec<Option<f32>> {
         let max_v: f32 = 0.0
         let seen = false
         for i in 0..n {
-            if h.points[i] is .Some(x) {
+            if History.point_at(h, i) is .Some(x) {
                 if !seen || x <= min_v { min_v = x; min_i = i }
                 if !seen || x >= max_v { max_v = x; max_i = i }
                 seen = true
@@ -85,7 +129,7 @@ pub fn History.downsample(h: History, max_points: u64) -> Vec<Option<f32>> {
         // Too few slots for the extremes: an even stride that spans the series.
         if max_points == 1 {
             let only = Vec.with_capacity<Option<f32>>(1)
-            only.push(h.points[n - 1])
+            only.push(History.point_at(h, n - 1))
             return only
         }
         let step = (n - 1).to_f64() / (max_points - 1).to_f64()
@@ -98,38 +142,1255 @@ pub fn History.downsample(h: History, max_points: u64) -> Vec<Option<f32>> {
     }
     let out = Vec.with_capacity<Option<f32>>(picked.len())
     for i in 0..n {
-        if picked.contains(i) { out.push(h.points[i]) }
+        if picked.contains(i) { out.push(History.point_at(h, i)) }
     }
     out
 }
 
-/// Latest readings, rates and per-metric history. The F00 stub keeps nothing:
-/// every getter answers `Loading`. F06 implements the real store.
-@derive(Copy)
-pub struct Store {}
+/// What one counter or ratio transition contributes to a series.
+@derive(Copy, Eq)
+enum Step {
+    /// No previous sample yet. The caller stores the baseline and draws nothing.
+    Baseline
+    /// The samples are too close together to trust a rate. Keep the old baseline.
+    Hold
+    /// A reset, a clock jump, or a non-finite result. Draw a gap.
+    Gap
+    Point { value: f32 }
+}
 
-pub fn Store.new() -> Store { Store {} }
+fn finite_point(v: f64) -> Step {
+    if !std.f64.is_finite(v) || v < 0.0 { return .Gap }
+    let f = v.to_f32()
+    if !std.f32.is_finite(f) || f < 0.0 { return .Gap }
+    .Point { value: f }
+}
 
-/// Records one sampler update. The F00 stub keeps nothing.
-pub fn Store.apply(mut s: Store, update: rv.core.Update, now_ns: u64) { }
+/// The clock went backwards or skipped more than `GAP_TICKS` intervals. Equal
+/// times are not a jump: the UI drains several queued gauges at one `now_ns`.
+fn clock_jumped(prev_ns: u64, next_ns: u64, interval_ns: u64) -> bool {
+    if next_ns < prev_ns { return true }
+    interval_ns > 0 && next_ns - prev_ns > interval_ns.saturating_mul(GAP_TICKS)
+}
 
-pub fn Store.cpu(s: Store) -> Reading<rv.core.CpuReading> { .Loading }
-pub fn Store.memory(s: Store) -> Reading<rv.core.MemoryReading> { .Loading }
-pub fn Store.disk(s: Store) -> Reading<rv.core.DiskReading> { .Loading }
-pub fn Store.volumes(s: Store) -> Reading<rv.core.VolumeReading> { .Loading }
-pub fn Store.net(s: Store) -> Reading<rv.core.NetReading> { .Loading }
-pub fn Store.processes(s: Store) -> Reading<rv.core.ProcessReading> { .Loading }
-pub fn Store.gpus(s: Store) -> Reading<rv.core.GpuReading> { .Loading }
-pub fn Store.sensors(s: Store) -> Reading<rv.core.SensorReading> { .Loading }
+fn time_class(prev_ns: u64, next_ns: u64, interval_ns: u64) -> Step {
+    if next_ns <= prev_ns { return .Gap }
+    let elapsed = next_ns - prev_ns
+    if clock_jumped(prev_ns, next_ns, interval_ns) { return .Gap }
+    if interval_ns > 0 && elapsed.saturating_mul(4) < interval_ns { return .Hold }
+    .Baseline
+}
 
-/// Runs the collectors in background lanes, sending raw updates to `out` until
-/// `stop` is set. The F00 stub runs no collector: it sleeps in slices of at most
-/// 200 ms (so a stop stays quick) and releases the sink on exit. F06 builds the
-/// real lanes with per-lane deadlines and `.Unsupported` back-off.
-pub fn run_lanes(cfg: Config, move out: std.sync.Sink<rv.core.Update>, stop: std.sync.Atomic<bool>) needs { std.tasks.Tasks } {
-    defer std.sync.Sink.release(move out)
-    while !stop.load(.Acquire) {
-        // Cancellation ends the lane; `defer` above releases the sink either way.
-        try { std.tasks.sleep(std.time.millis(200))? } catch { std.tasks.Cancelled => return }
+/// Byte or count rate between two cumulative readings. A reset, a backwards
+/// clock, a gap longer than three intervals, or a non-finite result is a gap,
+/// never a negative or a spike.
+fn counter_step(prev: u64, next: u64, prev_ns: u64, next_ns: u64, interval_ns: u64) -> Step {
+    let timing = time_class(prev_ns, next_ns, interval_ns)
+    if timing is .Gap || timing is .Hold { return timing }
+    match rv.core.per_second(prev, next, prev_ns, next_ns) {
+        .None => .Gap
+        .Some(v) => finite_point(v)
     }
+}
+
+/// Busy fraction of one core group. `busy_ratio` already clamps to 1.
+fn ratio_step(prev: rv.core.CoreTicks, next: rv.core.CoreTicks, prev_ns: u64, next_ns: u64, interval_ns: u64) -> Step {
+    let timing = time_class(prev_ns, next_ns, interval_ns)
+    if timing is .Gap || timing is .Hold { return timing }
+    match rv.core.busy_ratio(prev, next) {
+        .None => .Gap
+        .Some(v) => finite_point(v.to_f64())
+    }
+}
+
+/// Process or GPU busy time over wall time. 1.0 is one fully busy core.
+fn cpu_time_ratio(prev_cpu: u64, next_cpu: u64, prev_ns: u64, next_ns: u64, interval_ns: u64) -> Step {
+    let timing = time_class(prev_ns, next_ns, interval_ns)
+    if timing is .Gap || timing is .Hold { return timing }
+    if next_cpu < prev_cpu { return .Gap }
+    let elapsed = next_ns - prev_ns
+    finite_point((next_cpu - prev_cpu).to_f64() / elapsed.to_f64())
+}
+
+/// Next deadline after a sample that finished at `now_ns`. Missed ticks collapse
+/// to one step past `now_ns` so a late wake does not burst.
+fn advance_deadline(deadline_ns: u64, now_ns: u64, interval_ns: u64) -> (u64, bool) {
+    let interval = if interval_ns == 0 { 1 } else { interval_ns }
+    if now_ns < deadline_ns { return (deadline_ns, false) }
+    let behind = now_ns - deadline_ns
+    let missed = behind >= interval
+    let steps = (behind / interval).saturating_add(1)
+    (deadline_ns.saturating_add(steps.saturating_mul(interval)), missed)
+}
+
+fn schedule_next(deadline_ns: u64, finished_ns: u64, interval_ns: u64, err: Option<rv.core.CollectError>) -> u64 {
+    if err is .Some(.Unsupported) { return finished_ns.saturating_add(UNSUPPORTED_NS) }
+    let (next, _missed) = advance_deadline(deadline_ns, finished_ns, interval_ns)
+    next
+}
+
+/// Nanoseconds to sleep before the next look. Never more than one 200 ms slice,
+/// and a full slice while paused so a stop or a resume stays prompt.
+fn wake_ns(now_ns: u64, deadline_ns: u64, paused: bool) -> u64 {
+    if paused { return SLICE_NS }
+    if now_ns >= deadline_ns { return 0 }
+    let delay = deadline_ns - now_ns
+    if delay > SLICE_NS { SLICE_NS } else { delay }
+}
+
+fn metric_interval_ns(cfg: Config, metric: rv.core.Metric) -> u64 {
+    let ms = match metric {
+        .Cpu | .Memory | .Disk | .Net => cfg.fast_ms
+        .Processes | .Gpus => cfg.medium_ms
+        .Volumes | .Sensors => cfg.slow_ms
+    }
+    let ms = if ms == 0 { MIN_INTERVAL_MS } else { ms }
+    ms.saturating_mul(1_000_000)
+}
+
+fn stale_after_ns(cfg: Config, metric: rv.core.Metric) -> u64 {
+    metric_interval_ns(cfg, metric).saturating_mul(STALE_TICKS)
+}
+
+fn is_stale(as_of_ns: u64, at_ns: u64, after_ns: u64) -> bool {
+    as_of_ns > at_ns && as_of_ns - at_ns > after_ns
+}
+
+fn as_seconds(ns: u64) -> u64 { ns / 1_000_000_000 }
+
+fn finite_gauge(point: Option<f32>) -> Option<f32> {
+    if point is .Some(v) && std.f32.is_finite(v) { return .Some(v) }
+    .None
+}
+
+fn nonneg_gauge(point: Option<f32>) -> Option<f32> {
+    if point is .Some(v) && std.f32.is_finite(v) && v >= 0.0 { return .Some(v) }
+    .None
+}
+
+/// Used fraction in 0..=1. `None` when the total is missing or the counters disagree.
+fn used_ratio(total: u64, available: u64) -> Option<f32> {
+    if total == 0 || available > total { return .None }
+    match finite_point((total - available).to_f64() / total.to_f64()) {
+        .Point { value } => .Some(value)
+        _ => .None
+    }
+}
+
+/// A series that already has points lost its baseline (device removed, value
+/// unreadable), so the reading that restores it is a gap. A new series has none.
+fn mark_restart(mut h: History) {
+    if History.len(h) > 0 { History.push(mut h, .None) }
+}
+
+fn commit_step(mut h: History, step: Step) {
+    match step {
+        .Point { value } => History.push(mut h, .Some(value))
+        .Gap => History.push(mut h, .None)
+        .Baseline | .Hold => ()
+    }
+}
+
+enum Slot<T> {
+    Empty
+    Value { value: T, at_ns: u64 }
+    Failed { error: rv.core.CollectError, last: Option<T> }
+}
+
+fn fail_slot<T>(mut slot: Slot<T>, error: rv.core.CollectError) {
+    match move slot {
+        .Empty => slot = .Failed { error, last: .None }
+        .Value { value, .. } => slot = .Failed { error, last: .Some(move value) }
+        .Failed { last, .. } => slot = .Failed { error, last: move last }
+    }
+}
+
+fn ok_slot<T>(mut slot: Slot<T>, move value: T, at_ns: u64) {
+    slot = .Value { value: move value, at_ns }
+}
+
+fn present<T: std.Clone>(slot: Slot<T>, as_of_ns: u64, after_ns: u64) -> Reading<T> {
+    match slot {
+        .Empty => .Loading
+        .Value { value, at_ns } => {
+            if is_stale(as_of_ns, at_ns, after_ns) { .Stale { last_ok_s: as_seconds(at_ns) } }
+            else { .Ready { value: value.clone() } }
+        }
+        .Failed { error, .. } => .Unavailable { reason: error }
+    }
+}
+
+fn slot_error<T>(slot: Slot<T>) -> Option<rv.core.CollectError> {
+    match slot {
+        .Failed { error, .. } => .Some(error)
+        _ => .None
+    }
+}
+
+struct GaugeHist {
+    history: History
+    prev_ns: u64
+    have_prev: bool
+}
+
+fn GaugeHist.new() -> GaugeHist {
+    GaugeHist { history: History.with_capacity(HISTORY_CAP), prev_ns: 0, have_prev: false }
+}
+
+fn GaugeHist.note(mut g: GaugeHist, next_ns: u64, interval_ns: u64, point: Option<f32>) {
+    if g.have_prev {
+        if clock_jumped(g.prev_ns, next_ns, interval_ns) { History.push(mut g.history, .None) }
+    }
+    match finite_gauge(point) {
+        .Some(v) => History.push(mut g.history, .Some(v))
+        .None => History.push(mut g.history, .None)
+    }
+    g.prev_ns = next_ns
+    g.have_prev = true
+}
+
+struct CoreSeries {
+    history: History
+    prev: rv.core.CoreTicks
+    prev_ns: u64
+    have_prev: bool
+    last_seen_ns: u64
+    generation: u64
+}
+
+fn CoreSeries.new() -> CoreSeries {
+    CoreSeries {
+        history: History.with_capacity(HISTORY_CAP),
+        prev: rv.core.CoreTicks {},
+        prev_ns: 0,
+        have_prev: false,
+        last_seen_ns: 0,
+        generation: 0,
+    }
+}
+
+fn CoreSeries.note(mut series: CoreSeries, next: rv.core.CoreTicks, taken_ns: u64, interval_ns: u64) {
+    if !series.have_prev {
+        mark_restart(mut series.history)
+        series.prev = next
+        series.prev_ns = taken_ns
+        series.have_prev = true
+        return
+    }
+    let step = ratio_step(series.prev, next, series.prev_ns, taken_ns, interval_ns)
+    commit_step(mut series.history, step)
+    if step is .Hold { return }
+    series.prev = next
+    series.prev_ns = taken_ns
+}
+
+struct DiskSeries {
+    name: str
+    read_h: History
+    write_h: History
+    prev_read: u64
+    prev_write: u64
+    prev_ns: u64
+    have_prev: bool
+    last_seen_ns: u64
+    generation: u64
+}
+
+fn DiskSeries.new(move name: str, now_ns: u64, generation: u64) -> DiskSeries {
+    DiskSeries {
+        name: move name,
+        read_h: History.with_capacity(HISTORY_CAP),
+        write_h: History.with_capacity(HISTORY_CAP),
+        prev_read: 0,
+        prev_write: 0,
+        prev_ns: 0,
+        have_prev: false,
+        last_seen_ns: now_ns,
+        generation,
+    }
+}
+
+fn DiskSeries.note(mut d: DiskSeries, read_b: u64, write_b: u64, taken_ns: u64, interval_ns: u64) {
+    if !d.have_prev {
+        mark_restart(mut d.read_h)
+        mark_restart(mut d.write_h)
+        d.prev_read = read_b
+        d.prev_write = write_b
+        d.prev_ns = taken_ns
+        d.have_prev = true
+        return
+    }
+    let read_step = counter_step(d.prev_read, read_b, d.prev_ns, taken_ns, interval_ns)
+    let write_step = counter_step(d.prev_write, write_b, d.prev_ns, taken_ns, interval_ns)
+    commit_step(mut d.read_h, read_step)
+    commit_step(mut d.write_h, write_step)
+    if read_step is .Hold { return }
+    d.prev_read = read_b
+    d.prev_write = write_b
+    d.prev_ns = taken_ns
+}
+
+struct NetSeries {
+    name: str
+    rx_h: History
+    tx_h: History
+    prev_rx: u64
+    prev_tx: u64
+    prev_ns: u64
+    have_prev: bool
+    last_seen_ns: u64
+    generation: u64
+}
+
+fn NetSeries.new(move name: str, now_ns: u64, generation: u64) -> NetSeries {
+    NetSeries {
+        name: move name,
+        rx_h: History.with_capacity(HISTORY_CAP),
+        tx_h: History.with_capacity(HISTORY_CAP),
+        prev_rx: 0,
+        prev_tx: 0,
+        prev_ns: 0,
+        have_prev: false,
+        last_seen_ns: now_ns,
+        generation,
+    }
+}
+
+fn NetSeries.note(mut n: NetSeries, rx: u64, tx: u64, taken_ns: u64, interval_ns: u64) {
+    if !n.have_prev {
+        mark_restart(mut n.rx_h)
+        mark_restart(mut n.tx_h)
+        n.prev_rx = rx
+        n.prev_tx = tx
+        n.prev_ns = taken_ns
+        n.have_prev = true
+        return
+    }
+    let rx_step = counter_step(n.prev_rx, rx, n.prev_ns, taken_ns, interval_ns)
+    let tx_step = counter_step(n.prev_tx, tx, n.prev_ns, taken_ns, interval_ns)
+    commit_step(mut n.rx_h, rx_step)
+    commit_step(mut n.tx_h, tx_step)
+    if rx_step is .Hold { return }
+    n.prev_rx = rx
+    n.prev_tx = tx
+    n.prev_ns = taken_ns
+}
+
+struct ProcSeries {
+    pid: u32
+    start_us: i64
+    history: History
+    prev_cpu: u64
+    have_cpu: bool
+    prev_ns: u64
+    have_prev: bool
+    last_seen_ns: u64
+    generation: u64
+}
+
+fn ProcSeries.new(id: rv.core.ProcessId, now_ns: u64, generation: u64) -> ProcSeries {
+    ProcSeries {
+        pid: id.pid,
+        start_us: id.start_us,
+        history: History.with_capacity(HISTORY_CAP),
+        prev_cpu: 0,
+        have_cpu: false,
+        prev_ns: 0,
+        have_prev: false,
+        last_seen_ns: now_ns,
+        generation,
+    }
+}
+
+fn ProcSeries.same(series: ProcSeries, id: rv.core.ProcessId) -> bool {
+    series.pid == id.pid && series.start_us == id.start_us
+}
+
+fn ProcSeries.note(mut series: ProcSeries, cpu: Option<u64>, taken_ns: u64, interval_ns: u64) {
+    if cpu is .None {
+        History.push(mut series.history, .None)
+        series.have_cpu = false
+        return
+    }
+    let next = cpu ?? 0
+    if !series.have_cpu || !series.have_prev {
+        mark_restart(mut series.history)
+        series.prev_cpu = next
+        series.prev_ns = taken_ns
+        series.have_cpu = true
+        series.have_prev = true
+        return
+    }
+    let step = cpu_time_ratio(series.prev_cpu, next, series.prev_ns, taken_ns, interval_ns)
+    commit_step(mut series.history, step)
+    if step is .Hold { return }
+    series.prev_cpu = next
+    series.prev_ns = taken_ns
+}
+
+struct GpuSeries {
+    name: str
+    history: History
+    prev_busy: u64
+    have_busy: bool
+    prev_ns: u64
+    have_prev: bool
+    last_seen_ns: u64
+    generation: u64
+}
+
+fn GpuSeries.new(move name: str, now_ns: u64, generation: u64) -> GpuSeries {
+    GpuSeries {
+        name: move name,
+        history: History.with_capacity(HISTORY_CAP),
+        prev_busy: 0,
+        have_busy: false,
+        prev_ns: 0,
+        have_prev: false,
+        last_seen_ns: now_ns,
+        generation,
+    }
+}
+
+fn GpuSeries.note(mut g: GpuSeries, load: Option<rv.core.GpuLoad>, taken_ns: u64, interval_ns: u64) {
+    match load {
+        .None => {
+            History.push(mut g.history, .None)
+            g.have_busy = false
+            g.prev_ns = taken_ns
+            g.have_prev = true
+        }
+        .Some(.Ratio(ratio)) => {
+            if g.have_prev {
+                if clock_jumped(g.prev_ns, taken_ns, interval_ns) { History.push(mut g.history, .None) }
+            }
+            match nonneg_gauge(.Some(ratio)) {
+                .Some(v) => History.push(mut g.history, .Some(v))
+                .None => History.push(mut g.history, .None)
+            }
+            g.have_busy = false
+            g.prev_ns = taken_ns
+            g.have_prev = true
+        }
+        .Some(.BusyNs(busy)) => {
+            if !g.have_busy || !g.have_prev {
+                mark_restart(mut g.history)
+                g.prev_busy = busy
+                g.prev_ns = taken_ns
+                g.have_busy = true
+                g.have_prev = true
+                return
+            }
+            let step = cpu_time_ratio(g.prev_busy, busy, g.prev_ns, taken_ns, interval_ns)
+            commit_step(mut g.history, step)
+            if step is .Hold { return }
+            g.prev_busy = busy
+            g.prev_ns = taken_ns
+        }
+    }
+}
+
+struct NameGauge {
+    name: str
+    history: History
+    prev_ns: u64
+    have_prev: bool
+    last_seen_ns: u64
+    generation: u64
+}
+
+fn NameGauge.new(move name: str, now_ns: u64, generation: u64) -> NameGauge {
+    NameGauge {
+        name: move name,
+        history: History.with_capacity(HISTORY_CAP),
+        prev_ns: 0,
+        have_prev: false,
+        last_seen_ns: now_ns,
+        generation,
+    }
+}
+
+fn NameGauge.note(mut g: NameGauge, taken_ns: u64, interval_ns: u64, point: Option<f32>) {
+    if g.have_prev {
+        if clock_jumped(g.prev_ns, taken_ns, interval_ns) { History.push(mut g.history, .None) }
+    }
+    match finite_gauge(point) {
+        .Some(v) => History.push(mut g.history, .Some(v))
+        .None => History.push(mut g.history, .None)
+    }
+    g.prev_ns = taken_ns
+    g.have_prev = true
+}
+
+/// Latest readings, rates and per-metric history. Counter series start on the
+/// second sample. A reset, a missing device or a clock gap is `None`, never a
+/// negative rate. Series that disappear are dropped after ten minutes.
+pub struct Store {
+    priv cfg: Config
+    priv as_of_ns: u64
+    priv generation: u64
+    priv cpu: Slot<rv.core.CpuReading>
+    priv memory: Slot<rv.core.MemoryReading>
+    priv disk: Slot<rv.core.DiskReading>
+    priv volumes: Slot<rv.core.VolumeReading>
+    priv net: Slot<rv.core.NetReading>
+    priv processes: Slot<rv.core.ProcessReading>
+    priv gpus: Slot<rv.core.GpuReading>
+    priv sensors: Slot<rv.core.SensorReading>
+    priv cpu_total: CoreSeries
+    priv cores: Vec<CoreSeries>
+    priv memory_h: GaugeHist
+    priv disks: Vec<DiskSeries>
+    priv nets: Vec<NetSeries>
+    priv procs: Vec<ProcSeries>
+    priv gpu_h: Vec<GpuSeries>
+    priv volumes_h: Vec<NameGauge>
+    priv temps: Vec<NameGauge>
+    priv battery_h: GaugeHist
+}
+
+pub fn Store.new() -> Store { Store.with_config(Config {}) }
+
+/// Empty store whose stale windows and rate gaps follow `cfg`.
+pub fn Store.with_config(cfg: Config) -> Store {
+    Store {
+        cfg,
+        as_of_ns: 0,
+        generation: 0,
+        cpu: .Empty,
+        memory: .Empty,
+        disk: .Empty,
+        volumes: .Empty,
+        net: .Empty,
+        processes: .Empty,
+        gpus: .Empty,
+        sensors: .Empty,
+        cpu_total: CoreSeries.new(),
+        cores: [],
+        memory_h: GaugeHist.new(),
+        disks: [],
+        nets: [],
+        procs: [],
+        gpu_h: [],
+        volumes_h: [],
+        temps: [],
+        battery_h: GaugeHist.new(),
+    }
+}
+
+/// Replaces the intervals used for gaps and staleness. History is kept.
+pub fn Store.set_config(mut s: Store, cfg: Config) { s.cfg = cfg }
+
+/// Moves the store's idea of "now" so a quiet metric can become stale between samples.
+pub fn Store.tick(mut s: Store, now_ns: u64) {
+    if now_ns > s.as_of_ns { s.as_of_ns = now_ns }
+}
+
+fn Store.bump(mut s: Store) -> u64 {
+    s.generation = s.generation.wrapping_add(1)
+    if s.generation == 0 { s.generation = 1 }
+    s.generation
+}
+
+fn sum_ticks(cores: [rv.core.CoreTicks]) -> rv.core.CoreTicks {
+    let busy: u64 = 0
+    let total: u64 = 0
+    for c in cores {
+        busy = busy.saturating_add(c.busy)
+        total = total.saturating_add(c.total)
+    }
+    rv.core.CoreTicks { busy, total }
+}
+
+fn stamp(taken_ns: u64, now_ns: u64) -> u64 {
+    if taken_ns == 0 { now_ns } else { taken_ns }
+}
+
+fn expire_at(last_seen_ns: u64, now_ns: u64) -> bool {
+    now_ns > last_seen_ns && now_ns - last_seen_ns > VANISH_NS
+}
+
+/// Records one sampler update: the latest reading or error, rates since the
+/// previous sample, and one history point. `now_ns` is the monotonic time the
+/// UI applied the update. It is only ever compared with earlier `now_ns` values;
+/// counter rates use the collector's own `taken_ns`, so the two clocks may differ.
+pub fn Store.apply(mut s: Store, update: rv.core.Update, now_ns: u64) {
+    if now_ns > s.as_of_ns { s.as_of_ns = now_ns }
+    match update {
+        .Cpu(reading) => apply_cpu(mut s, reading.clone(), now_ns)
+        .Memory(reading) => apply_memory(mut s, reading, now_ns)
+        .Disk(reading) => apply_disk(mut s, reading.clone(), now_ns)
+        .Volumes(reading) => apply_volumes(mut s, reading.clone(), now_ns)
+        .Net(reading) => apply_net(mut s, reading.clone(), now_ns)
+        .Processes(reading) => apply_processes(mut s, reading.clone(), now_ns)
+        .Gpus(reading) => apply_gpus(mut s, reading.clone(), now_ns)
+        .Sensors(reading) => apply_sensors(mut s, reading.clone(), now_ns)
+        .Failed { metric, error } => apply_failed(mut s, metric, error)
+    }
+}
+
+fn apply_failed(mut s: Store, metric: rv.core.Metric, error: rv.core.CollectError) {
+    match metric {
+        .Cpu => fail_slot(mut s.cpu, error)
+        .Memory => fail_slot(mut s.memory, error)
+        .Disk => fail_slot(mut s.disk, error)
+        .Volumes => fail_slot(mut s.volumes, error)
+        .Net => fail_slot(mut s.net, error)
+        .Processes => fail_slot(mut s.processes, error)
+        .Gpus => fail_slot(mut s.gpus, error)
+        .Sensors => fail_slot(mut s.sensors, error)
+    }
+}
+
+fn apply_cpu(mut s: Store, move reading: rv.core.CpuReading, now_ns: u64) {
+    let taken = stamp(reading.taken_ns, now_ns)
+    let interval = metric_interval_ns(s.cfg, .Cpu)
+    let total = sum_ticks(reading.cores)
+    // Sums over different cores do not compare: start the total again.
+    if Store.core_count(s) != reading.cores.len() { s.cpu_total.have_prev = false }
+    CoreSeries.note(mut s.cpu_total, total, taken, interval)
+    let gen = Store.bump(mut s)
+    let n = reading.cores.len()
+    for i in 0..n {
+        while s.cores.len() <= i {
+            let created = CoreSeries.new()
+            s.cores.push(move created)
+        }
+        s.cores[i].generation = gen
+        s.cores[i].last_seen_ns = now_ns
+        CoreSeries.note(mut s.cores[i], reading.cores[i], taken, interval)
+    }
+    for core in mut s.cores {
+        if core.generation != gen {
+            History.push(mut core.history, .None)
+            core.have_prev = false
+        }
+    }
+    while s.cores.len() > 0 && expire_at(s.cores[s.cores.len() - 1].last_seen_ns, now_ns) {
+        let _gone = s.cores.pop() ?? break
+    }
+    ok_slot(mut s.cpu, move reading, now_ns)
+}
+
+fn apply_memory(mut s: Store, reading: rv.core.MemoryReading, now_ns: u64) {
+    let interval = metric_interval_ns(s.cfg, .Memory)
+    GaugeHist.note(mut s.memory_h, now_ns, interval, used_ratio(reading.total, reading.available))
+    ok_slot(mut s.memory, reading, now_ns)
+}
+
+fn apply_disk(mut s: Store, move reading: rv.core.DiskReading, now_ns: u64) {
+    let taken = stamp(reading.taken_ns, now_ns)
+    let interval = metric_interval_ns(s.cfg, .Disk)
+    let gen = Store.bump(mut s)
+    for device in reading.devices {
+        let found = false
+        for d in mut s.disks {
+            if d.name == device.name {
+                if d.generation != gen {
+                    d.generation = gen
+                    d.last_seen_ns = now_ns
+                    DiskSeries.note(mut d, device.read_bytes, device.write_bytes, taken, interval)
+                }
+                found = true
+                break
+            }
+        }
+        if !found {
+            let d = DiskSeries.new(device.name.clone(), now_ns, gen)
+            DiskSeries.note(mut d, device.read_bytes, device.write_bytes, taken, interval)
+            s.disks.push(move d)
+        }
+    }
+    for d in mut s.disks {
+        if d.generation != gen {
+            History.push(mut d.read_h, .None)
+            History.push(mut d.write_h, .None)
+            // Another device may come back under this name: never pair across an absence.
+            d.have_prev = false
+        }
+    }
+    drop_expired_disks(mut s.disks, now_ns)
+    ok_slot(mut s.disk, move reading, now_ns)
+}
+
+fn drop_expired_disks(mut list: Vec<DiskSeries>, now_ns: u64) {
+    let i: u64 = 0
+    while i < list.len() {
+        if expire_at(list[i].last_seen_ns, now_ns) {
+            let _gone = list.swap_remove(i) ?? break
+        } else {
+            i += 1
+        }
+    }
+}
+
+fn apply_net(mut s: Store, move reading: rv.core.NetReading, now_ns: u64) {
+    let taken = stamp(reading.taken_ns, now_ns)
+    let interval = metric_interval_ns(s.cfg, .Net)
+    let gen = Store.bump(mut s)
+    for iface in reading.interfaces {
+        let found = false
+        for n in mut s.nets {
+            if n.name == iface.name {
+                if n.generation != gen {
+                    n.generation = gen
+                    n.last_seen_ns = now_ns
+                    NetSeries.note(mut n, iface.rx_bytes, iface.tx_bytes, taken, interval)
+                }
+                found = true
+                break
+            }
+        }
+        if !found {
+            let n = NetSeries.new(iface.name.clone(), now_ns, gen)
+            NetSeries.note(mut n, iface.rx_bytes, iface.tx_bytes, taken, interval)
+            s.nets.push(move n)
+        }
+    }
+    for n in mut s.nets {
+        if n.generation != gen {
+            History.push(mut n.rx_h, .None)
+            History.push(mut n.tx_h, .None)
+            n.have_prev = false
+        }
+    }
+    let i: u64 = 0
+    while i < s.nets.len() {
+        if expire_at(s.nets[i].last_seen_ns, now_ns) {
+            let _gone = s.nets.swap_remove(i) ?? break
+        } else {
+            i += 1
+        }
+    }
+    ok_slot(mut s.net, move reading, now_ns)
+}
+
+fn apply_processes(mut s: Store, move reading: rv.core.ProcessReading, now_ns: u64) {
+    let taken = stamp(reading.taken_ns, now_ns)
+    let interval = metric_interval_ns(s.cfg, .Processes)
+    let gen = Store.bump(mut s)
+    for proc in reading.processes {
+        let found = false
+        for series in mut s.procs {
+            if ProcSeries.same(series, proc.id) {
+                if series.generation != gen {
+                    series.generation = gen
+                    series.last_seen_ns = now_ns
+                    ProcSeries.note(mut series, proc.cpu_ns, taken, interval)
+                }
+                found = true
+                break
+            }
+        }
+        if !found {
+            let series = ProcSeries.new(proc.id, now_ns, gen)
+            ProcSeries.note(mut series, proc.cpu_ns, taken, interval)
+            s.procs.push(move series)
+        }
+    }
+    for series in mut s.procs {
+        if series.generation != gen {
+            History.push(mut series.history, .None)
+            series.have_prev = false
+        }
+    }
+    let i: u64 = 0
+    while i < s.procs.len() {
+        if expire_at(s.procs[i].last_seen_ns, now_ns) {
+            let _gone = s.procs.swap_remove(i) ?? break
+        } else {
+            i += 1
+        }
+    }
+    ok_slot(mut s.processes, move reading, now_ns)
+}
+
+fn apply_gpus(mut s: Store, move reading: rv.core.GpuReading, now_ns: u64) {
+    let taken = stamp(reading.taken_ns, now_ns)
+    let interval = metric_interval_ns(s.cfg, .Gpus)
+    let gen = Store.bump(mut s)
+    for gpu in reading.gpus {
+        let found = false
+        for series in mut s.gpu_h {
+            if series.name == gpu.name {
+                if series.generation != gen {
+                    series.generation = gen
+                    series.last_seen_ns = now_ns
+                    GpuSeries.note(mut series, gpu.load, taken, interval)
+                }
+                found = true
+                break
+            }
+        }
+        if !found {
+            let series = GpuSeries.new(gpu.name.clone(), now_ns, gen)
+            GpuSeries.note(mut series, gpu.load, taken, interval)
+            s.gpu_h.push(move series)
+        }
+    }
+    for series in mut s.gpu_h {
+        if series.generation != gen {
+            History.push(mut series.history, .None)
+            series.have_prev = false
+        }
+    }
+    let i: u64 = 0
+    while i < s.gpu_h.len() {
+        if expire_at(s.gpu_h[i].last_seen_ns, now_ns) {
+            let _gone = s.gpu_h.swap_remove(i) ?? break
+        } else {
+            i += 1
+        }
+    }
+    ok_slot(mut s.gpus, move reading, now_ns)
+}
+
+fn apply_volumes(mut s: Store, move reading: rv.core.VolumeReading, now_ns: u64) {
+    let interval = metric_interval_ns(s.cfg, .Volumes)
+    let gen = Store.bump(mut s)
+    for vol in reading.volumes {
+        let point = used_ratio(vol.total, vol.available)
+        let found = false
+        for series in mut s.volumes_h {
+            if series.name == vol.mount {
+                if series.generation != gen {
+                    series.generation = gen
+                    series.last_seen_ns = now_ns
+                    NameGauge.note(mut series, now_ns, interval, point)
+                }
+                found = true
+                break
+            }
+        }
+        if !found {
+            let series = NameGauge.new(vol.mount.clone(), now_ns, gen)
+            NameGauge.note(mut series, now_ns, interval, point)
+            s.volumes_h.push(move series)
+        }
+    }
+    for series in mut s.volumes_h {
+        if series.generation != gen { History.push(mut series.history, .None) }
+    }
+    let i: u64 = 0
+    while i < s.volumes_h.len() {
+        if expire_at(s.volumes_h[i].last_seen_ns, now_ns) {
+            let _gone = s.volumes_h.swap_remove(i) ?? break
+        } else {
+            i += 1
+        }
+    }
+    ok_slot(mut s.volumes, move reading, now_ns)
+}
+
+fn apply_sensors(mut s: Store, move reading: rv.core.SensorReading, now_ns: u64) {
+    let interval = metric_interval_ns(s.cfg, .Sensors)
+    let gen = Store.bump(mut s)
+    for temp in reading.temperatures {
+        let found = false
+        for series in mut s.temps {
+            if series.name == temp.label {
+                if series.generation != gen {
+                    series.generation = gen
+                    series.last_seen_ns = now_ns
+                    NameGauge.note(mut series, now_ns, interval, .Some(temp.celsius))
+                }
+                found = true
+                break
+            }
+        }
+        if !found {
+            let series = NameGauge.new(temp.label.clone(), now_ns, gen)
+            NameGauge.note(mut series, now_ns, interval, .Some(temp.celsius))
+            s.temps.push(move series)
+        }
+    }
+    for series in mut s.temps {
+        if series.generation != gen { History.push(mut series.history, .None) }
+    }
+    let i: u64 = 0
+    while i < s.temps.len() {
+        if expire_at(s.temps[i].last_seen_ns, now_ns) {
+            let _gone = s.temps.swap_remove(i) ?? break
+        } else {
+            i += 1
+        }
+    }
+    let battery: Option<f32> = match reading.battery {
+        .Some(b) => nonneg_gauge(.Some(b.ratio))
+        .None => Option.None
+    }
+    GaugeHist.note(mut s.battery_h, now_ns, interval, battery)
+    ok_slot(mut s.sensors, move reading, now_ns)
+}
+
+pub fn Store.cpu(s: Store) -> Reading<rv.core.CpuReading> {
+    present(s.cpu, s.as_of_ns, stale_after_ns(s.cfg, .Cpu))
+}
+pub fn Store.memory(s: Store) -> Reading<rv.core.MemoryReading> {
+    present(s.memory, s.as_of_ns, stale_after_ns(s.cfg, .Memory))
+}
+pub fn Store.disk(s: Store) -> Reading<rv.core.DiskReading> {
+    present(s.disk, s.as_of_ns, stale_after_ns(s.cfg, .Disk))
+}
+pub fn Store.volumes(s: Store) -> Reading<rv.core.VolumeReading> {
+    present(s.volumes, s.as_of_ns, stale_after_ns(s.cfg, .Volumes))
+}
+pub fn Store.net(s: Store) -> Reading<rv.core.NetReading> {
+    present(s.net, s.as_of_ns, stale_after_ns(s.cfg, .Net))
+}
+pub fn Store.processes(s: Store) -> Reading<rv.core.ProcessReading> {
+    present(s.processes, s.as_of_ns, stale_after_ns(s.cfg, .Processes))
+}
+pub fn Store.gpus(s: Store) -> Reading<rv.core.GpuReading> {
+    present(s.gpus, s.as_of_ns, stale_after_ns(s.cfg, .Gpus))
+}
+pub fn Store.sensors(s: Store) -> Reading<rv.core.SensorReading> {
+    present(s.sensors, s.as_of_ns, stale_after_ns(s.cfg, .Sensors))
+}
+
+/// The error from the latest failed read, if that is still the latest outcome.
+pub fn Store.last_error(s: Store, metric: rv.core.Metric) -> Option<rv.core.CollectError> {
+    match metric {
+        .Cpu => slot_error(s.cpu)
+        .Memory => slot_error(s.memory)
+        .Disk => slot_error(s.disk)
+        .Volumes => slot_error(s.volumes)
+        .Net => slot_error(s.net)
+        .Processes => slot_error(s.processes)
+        .Gpus => slot_error(s.gpus)
+        .Sensors => slot_error(s.sensors)
+    }
+}
+
+/// Logical cores in the latest CPU reading, or 0 when CPU has not been read.
+/// Process CPU history is a fraction of one core; divide by this to show a
+/// share of the machine. Zero means the view should not normalise.
+pub fn Store.core_count(s: Store) -> u64 {
+    match s.cpu {
+        .Value { value, .. } => value.cores.len()
+        .Failed { last, .. } => match last {
+            .Some(value) => value.cores.len()
+            .None => 0
+        }
+        .Empty => 0
+    }
+}
+
+pub fn Store.cpu_history(s: Store) -> History { s.cpu_total.history.clone() }
+
+pub fn Store.core_history(s: Store, index: u64) -> Option<History> {
+    if index >= s.cores.len() { return .None }
+    .Some(s.cores[index].history.clone())
+}
+
+pub fn Store.memory_history(s: Store) -> History { s.memory_h.history.clone() }
+
+pub fn Store.disk_read_history(s: Store, name: str) -> Option<History> {
+    for d in s.disks {
+        if d.name == name { return .Some(d.read_h.clone()) }
+    }
+    .None
+}
+
+pub fn Store.disk_write_history(s: Store, name: str) -> Option<History> {
+    for d in s.disks {
+        if d.name == name { return .Some(d.write_h.clone()) }
+    }
+    .None
+}
+
+pub fn Store.net_rx_history(s: Store, name: str) -> Option<History> {
+    for n in s.nets {
+        if n.name == name { return .Some(n.rx_h.clone()) }
+    }
+    .None
+}
+
+pub fn Store.net_tx_history(s: Store, name: str) -> Option<History> {
+    for n in s.nets {
+        if n.name == name { return .Some(n.tx_h.clone()) }
+    }
+    .None
+}
+
+pub fn Store.volume_history(s: Store, mount: str) -> Option<History> {
+    for series in s.volumes_h {
+        if series.name == mount { return .Some(series.history.clone()) }
+    }
+    .None
+}
+
+pub fn Store.process_cpu_history(s: Store, id: rv.core.ProcessId) -> Option<History> {
+    for series in s.procs {
+        if ProcSeries.same(series, id) { return .Some(series.history.clone()) }
+    }
+    .None
+}
+
+pub fn Store.gpu_history(s: Store, name: str) -> Option<History> {
+    for series in s.gpu_h {
+        if series.name == name { return .Some(series.history.clone()) }
+    }
+    .None
+}
+
+pub fn Store.temperature_history(s: Store, label: str) -> Option<History> {
+    for series in s.temps {
+        if series.name == label { return .Some(series.history.clone()) }
+    }
+    .None
+}
+
+pub fn Store.battery_history(s: Store) -> History { s.battery_h.history.clone() }
+
+fn emit(out: std.sync.Sink<rv.core.Update>, move update: rv.core.Update) {
+    let _ = out.try_send(move update)
+}
+
+fn sleep_slice(ns: u64) -> bool needs { std.tasks.Tasks } {
+    if ns == 0 { return true }
+    try { std.tasks.sleep(std.time.nanos(ns))? } catch { std.tasks.Cancelled => return false }
+    true
+}
+
+fn sample_cpu(out: std.sync.Sink<rv.core.Update>) -> Option<rv.core.CollectError> needs { rv.core.Cpu } {
+    try {
+        let reading = rv.core.Cpu.read()?
+        emit(out, .Cpu(move reading))
+        .None
+    } catch { e => {
+        emit(out, .Failed { metric: .Cpu, error: e })
+        .Some(e)
+    }}
+}
+
+fn sample_memory(out: std.sync.Sink<rv.core.Update>) -> Option<rv.core.CollectError> needs { rv.core.Memory } {
+    try {
+        let reading = rv.core.Memory.read()?
+        emit(out, .Memory(reading))
+        .None
+    } catch { e => {
+        emit(out, .Failed { metric: .Memory, error: e })
+        .Some(e)
+    }}
+}
+
+fn sample_disk(out: std.sync.Sink<rv.core.Update>) -> Option<rv.core.CollectError> needs { rv.core.Disk } {
+    try {
+        let reading = rv.core.Disk.read()?
+        emit(out, .Disk(move reading))
+        .None
+    } catch { e => {
+        emit(out, .Failed { metric: .Disk, error: e })
+        .Some(e)
+    }}
+}
+
+fn sample_net(out: std.sync.Sink<rv.core.Update>) -> Option<rv.core.CollectError> needs { rv.core.Net } {
+    try {
+        let reading = rv.core.Net.read()?
+        emit(out, .Net(move reading))
+        .None
+    } catch { e => {
+        emit(out, .Failed { metric: .Net, error: e })
+        .Some(e)
+    }}
+}
+
+fn sample_processes(out: std.sync.Sink<rv.core.Update>) -> Option<rv.core.CollectError> needs { rv.core.Processes } {
+    try {
+        let reading = rv.core.Processes.read()?
+        emit(out, .Processes(move reading))
+        .None
+    } catch { e => {
+        emit(out, .Failed { metric: .Processes, error: e })
+        .Some(e)
+    }}
+}
+
+fn sample_gpus(out: std.sync.Sink<rv.core.Update>) -> Option<rv.core.CollectError> needs { rv.core.Gpus } {
+    try {
+        let reading = rv.core.Gpus.read()?
+        emit(out, .Gpus(move reading))
+        .None
+    } catch { e => {
+        emit(out, .Failed { metric: .Gpus, error: e })
+        .Some(e)
+    }}
+}
+
+fn sample_volumes(out: std.sync.Sink<rv.core.Update>) -> Option<rv.core.CollectError> needs { rv.core.Volumes } {
+    try {
+        let reading = rv.core.Volumes.read()?
+        emit(out, .Volumes(move reading))
+        .None
+    } catch { e => {
+        emit(out, .Failed { metric: .Volumes, error: e })
+        .Some(e)
+    }}
+}
+
+fn sample_sensors(out: std.sync.Sink<rv.core.Update>) -> Option<rv.core.CollectError> needs { rv.core.Sensors } {
+    try {
+        let reading = rv.core.Sensors.read()?
+        emit(out, .Sensors(move reading))
+        .None
+    } catch { e => {
+        emit(out, .Failed { metric: .Sensors, error: e })
+        .Some(e)
+    }}
+}
+
+@inline
+fn metric_loop(
+    interval_ns: u64,
+    pause: std.sync.Atomic<bool>,
+    stop: std.sync.Atomic<bool>,
+    mut deadline: u64,
+    read: () -> Option<rv.core.CollectError> from { read },
+) -> () needs { std.tasks.Tasks, std.sys.Clock } {
+    while !stop.load(.Acquire) {
+        let paused = pause.load(.Acquire)
+        let now = std.sys.Clock.now()
+        let wait = wake_ns(now, deadline, paused)
+        if wait > 0 {
+            if !sleep_slice(wait) { return }
+            continue
+        }
+        let err = read()
+        let finished = std.sys.Clock.now()
+        deadline = schedule_next(deadline, finished, interval_ns, err)
+    }
+}
+
+fn cpu_lane(interval_ns: u64, pause: std.sync.Atomic<bool>, stop: std.sync.Atomic<bool>, out: std.sync.Sink<rv.core.Update>) needs { std.tasks.Tasks, std.sys.Clock, rv.core.Cpu } {
+    let deadline = std.sys.Clock.now()
+    metric_loop(interval_ns, pause, stop, mut deadline, { => sample_cpu(out) })
+}
+
+fn memory_lane(interval_ns: u64, pause: std.sync.Atomic<bool>, stop: std.sync.Atomic<bool>, out: std.sync.Sink<rv.core.Update>) needs { std.tasks.Tasks, std.sys.Clock, rv.core.Memory } {
+    let deadline = std.sys.Clock.now()
+    metric_loop(interval_ns, pause, stop, mut deadline, { => sample_memory(out) })
+}
+
+fn disk_lane(interval_ns: u64, pause: std.sync.Atomic<bool>, stop: std.sync.Atomic<bool>, out: std.sync.Sink<rv.core.Update>) needs { std.tasks.Tasks, std.sys.Clock, rv.core.Disk } {
+    let deadline = std.sys.Clock.now()
+    metric_loop(interval_ns, pause, stop, mut deadline, { => sample_disk(out) })
+}
+
+fn net_lane(interval_ns: u64, pause: std.sync.Atomic<bool>, stop: std.sync.Atomic<bool>, out: std.sync.Sink<rv.core.Update>) needs { std.tasks.Tasks, std.sys.Clock, rv.core.Net } {
+    let deadline = std.sys.Clock.now()
+    metric_loop(interval_ns, pause, stop, mut deadline, { => sample_net(out) })
+}
+
+fn process_lane(interval_ns: u64, pause: std.sync.Atomic<bool>, stop: std.sync.Atomic<bool>, out: std.sync.Sink<rv.core.Update>) needs { std.tasks.Tasks, std.sys.Clock, rv.core.Processes } {
+    let deadline = std.sys.Clock.now()
+    metric_loop(interval_ns, pause, stop, mut deadline, { => sample_processes(out) })
+}
+
+fn gpu_lane(interval_ns: u64, pause: std.sync.Atomic<bool>, stop: std.sync.Atomic<bool>, out: std.sync.Sink<rv.core.Update>) needs { std.tasks.Tasks, std.sys.Clock, rv.core.Gpus } {
+    let deadline = std.sys.Clock.now()
+    metric_loop(interval_ns, pause, stop, mut deadline, { => sample_gpus(out) })
+}
+
+fn volume_lane(interval_ns: u64, pause: std.sync.Atomic<bool>, stop: std.sync.Atomic<bool>, out: std.sync.Sink<rv.core.Update>) needs { std.tasks.Tasks, std.sys.Clock, rv.core.Volumes } {
+    let deadline = std.sys.Clock.now()
+    metric_loop(interval_ns, pause, stop, mut deadline, { => sample_volumes(out) })
+}
+
+fn sensor_lane(interval_ns: u64, pause: std.sync.Atomic<bool>, stop: std.sync.Atomic<bool>, out: std.sync.Sink<rv.core.Update>) needs { std.tasks.Tasks, std.sys.Clock, rv.core.Sensors } {
+    let deadline = std.sys.Clock.now()
+    metric_loop(interval_ns, pause, stop, mut deadline, { => sample_sensors(out) })
+}
+
+fn start_lanes(cfg: Config, pause: std.sync.Atomic<bool>, stop: std.sync.Atomic<bool>, move out: std.sync.Sink<rv.core.Update>) needs {
+    std.tasks.Tasks
+    std.sys.Clock
+    rv.core.Cpu
+    rv.core.Memory
+    rv.core.Disk
+    rv.core.Volumes
+    rv.core.Net
+    rv.core.Processes
+    rv.core.Gpus
+    rv.core.Sensors
+} {
+    // One task per metric. They share an interval, but a blocked disk read
+    // cannot delay the CPU task. Sinks are borrowed into the forks and released
+    // here after every lane has joined.
+    defer std.sync.Sink.release(move out)
+    let cpu_tx = std.sync.Sink.share(out)
+    let mem_tx = std.sync.Sink.share(out)
+    let disk_tx = std.sync.Sink.share(out)
+    let net_tx = std.sync.Sink.share(out)
+    let proc_tx = std.sync.Sink.share(out)
+    let gpu_tx = std.sync.Sink.share(out)
+    let vol_tx = std.sync.Sink.share(out)
+    let sensor_tx = std.sync.Sink.share(out)
+    let fast = metric_interval_ns(cfg, .Cpu)
+    let medium = metric_interval_ns(cfg, .Processes)
+    let slow = metric_interval_ns(cfg, .Volumes)
+    scope {
+        let cpu = fork { cpu_lane(fast, pause, stop, cpu_tx) }
+        let memory = fork { memory_lane(fast, pause, stop, mem_tx) }
+        let disk = fork { disk_lane(fast, pause, stop, disk_tx) }
+        let net = fork { net_lane(fast, pause, stop, net_tx) }
+        let procs = fork { process_lane(medium, pause, stop, proc_tx) }
+        let gpus = fork { gpu_lane(medium, pause, stop, gpu_tx) }
+        let vols = fork { volume_lane(slow, pause, stop, vol_tx) }
+        let sensors = fork { sensor_lane(slow, pause, stop, sensor_tx) }
+        std.tasks.Task.join_ok(move cpu)
+        std.tasks.Task.join_ok(move memory)
+        std.tasks.Task.join_ok(move disk)
+        std.tasks.Task.join_ok(move net)
+        std.tasks.Task.join_ok(move procs)
+        std.tasks.Task.join_ok(move gpus)
+        std.tasks.Task.join_ok(move vols)
+        std.tasks.Task.join_ok(move sensors)
+    }
+    std.sync.Sink.release(move cpu_tx)
+    std.sync.Sink.release(move mem_tx)
+    std.sync.Sink.release(move disk_tx)
+    std.sync.Sink.release(move net_tx)
+    std.sync.Sink.release(move proc_tx)
+    std.sync.Sink.release(move gpu_tx)
+    std.sync.Sink.release(move vol_tx)
+    std.sync.Sink.release(move sensor_tx)
+}
+
+/// Runs every collector on its own task until `stop` is set. `cfg.paused` is
+/// read once, at the start. Sleeps are sliced to at most 200 ms. `.Unsupported`
+/// waits 60 s; every other result waits the lane interval. Missed ticks are
+/// skipped rather than replayed.
+pub fn run_lanes(cfg: Config, move out: std.sync.Sink<rv.core.Update>, stop: std.sync.Atomic<bool>) needs {
+    std.tasks.Tasks
+    std.sys.Clock
+    rv.core.Cpu
+    rv.core.Memory
+    rv.core.Disk
+    rv.core.Volumes
+    rv.core.Net
+    rv.core.Processes
+    rv.core.Gpus
+    rv.core.Sensors
+} {
+    let pause = std.sync.Atomic.new(cfg.paused)
+    start_lanes(cfg, pause, stop, move out)
+}
+
+/// Same lanes as `run_lanes`, but `pause` is read on every wake. A resume after
+/// missed deadlines samples once; `Store.apply` turns the time jump into one gap.
+pub fn run_lanes_pausable(cfg: Config, pause: std.sync.Atomic<bool>, move out: std.sync.Sink<rv.core.Update>, stop: std.sync.Atomic<bool>) needs {
+    std.tasks.Tasks
+    std.sys.Clock
+    rv.core.Cpu
+    rv.core.Memory
+    rv.core.Disk
+    rv.core.Volumes
+    rv.core.Net
+    rv.core.Processes
+    rv.core.Gpus
+    rv.core.Sensors
+} {
+    start_lanes(cfg, pause, stop, move out)
 }
