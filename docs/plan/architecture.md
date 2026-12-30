@@ -84,7 +84,7 @@ NVML is loaded at run time. A machine without it is a normal case, not an error.
 - Each lane is one task in a `scope`. A slow disk cannot delay the CPU chart.
 - Skip network filesystems by default: a dead mount can block `statvfs` and then block exit.
 - The channel is bounded. When it is full, drop the new reading; never block a lane.
-- The main loop drains the channel after each `Runner.next`, applies updates to `Store`, and calls `invalidate` only when something changed. A 100 ms `Shell.every` timer wakes it.
+- The main loop drains the channel after each `Runner.next`, applies updates to `Store`, and calls `invalidate` only when something changed. `Runner.set_idle_wait_ms(100)` wakes it; `Shell.every` is not used because each of its messages redraws the window.
 - On close: set `stop`, close the channel, join lanes. Lanes sleep in slices of at most 200 ms so exit stays quick.
 - `Store` keeps 600 one-second points per series in ring buffers. Charts reduce to at most 240 points, keeping peaks.
 
