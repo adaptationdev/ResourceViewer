@@ -1,0 +1,9 @@
+/// `rv.memory`: total, available, cached and swap bytes.
+/// F00 ships the stub; F02 (docs/plan/features/F02-memory.md) fills in the readers.
+Package {
+    name: "rv.memory"
+    version: "0.1.0"
+    caps: [.Fs]
+    deps: [Dep { name: "rv.core" }]
+    ffi: Ffi { symbols: [] }
+}

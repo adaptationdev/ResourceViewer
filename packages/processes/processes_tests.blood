@@ -1,0 +1,11 @@
+namespace rv.processes
+
+test "stubs are unsupported on every OS" {
+    provide { std.sys.Fs.Empty, rv.processes.Live, rv.processes.control.Live } {
+        let list = try { let _ = rv.core.Processes.read()?; false } catch { rv.core.CollectError.Unsupported => true, _ => false }
+        assert list
+        let id = rv.core.ProcessId { pid: 42, start_us: 0 }
+        let terminate = try { let _ = rv.core.ProcessControl.terminate(id)?; false } catch { rv.core.CollectError.Unsupported => true, _ => false }
+        assert terminate
+    }
+}

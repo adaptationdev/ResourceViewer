@@ -1,0 +1,10 @@
+/// `rv.processes`: the process list and safe termination. Two services:
+/// `rv.processes.Processes` (medium lane) and `rv.processes.ProcessControl`.
+/// F00 ships the stubs; F05 (docs/plan/features/F05-processes.md) fills them in.
+Package {
+    name: "rv.processes"
+    version: "0.1.0"
+    caps: [.Fs, .Process]
+    deps: [Dep { name: "rv.core" }]
+    ffi: Ffi { symbols: [] }
+}

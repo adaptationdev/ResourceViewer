@@ -1,0 +1,8 @@
+namespace rv.sensors
+
+test "stub is unsupported on every OS" {
+    provide { std.sys.Fs.Empty, rv.sensors.Live } {
+        let unsupported = try { let _ = rv.core.Sensors.read()?; false } catch { rv.core.CollectError.Unsupported => true, _ => false }
+        assert unsupported
+    }
+}

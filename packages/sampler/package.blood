@@ -1,0 +1,9 @@
+/// `rv.sampler`: background lanes that run collectors, and the store that turns
+/// raw readings into display-ready series. F00 ships the signatures with stub
+/// bodies; F06 (docs/plan/features/F06-sampler.md) owns the implementation.
+Package {
+    name: "rv.sampler"
+    version: "0.1.0"
+    caps: []
+    deps: [Dep { name: "rv.core" }]
+}

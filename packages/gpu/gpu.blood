@@ -1,0 +1,20 @@
+namespace rv.gpu
+
+// F10 declares the foreign OS calls here as a `shareable extern service Os { ... }`
+// (one op per symbol, each tagged `@target(os: "...")`, mirrored in `ffi.symbols`
+// in package.blood; NVML is loaded at run time through `@indirect`). Blood 0.0.28
+// rejects an extern service with no functions, so the F00 stub carries the wiring
+// only: `ffi: Ffi { symbols: [] }` in the manifest.
+
+/// Live GPU collector (medium lane). F00 ships a stub that is unsupported on
+/// every OS; F10 adds the readers.
+pub layer Live: rv.core.Gpus needs { std.sys.Fs } {
+    fn read() -> rv.core.GpuReading fails { rv.core.CollectError } {
+        match std.os.target() {
+            .Windows => fail .Unsupported,
+            .Linux => fail .Unsupported,
+            .MacOs => fail .Unsupported,
+            .Wasm => fail .Unsupported,
+        }
+    }
+}

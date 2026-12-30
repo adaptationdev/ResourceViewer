@@ -1,0 +1,11 @@
+/// `rv.disk`: bytes read and written per physical disk, and used space per volume.
+/// Two services because they run in different sampler lanes: `rv.disk.Disk` is fast,
+/// `rv.disk.Volumes` is slow. F00 ships the stubs; F03
+/// (docs/plan/features/F03-disk.md) fills in the readers.
+Package {
+    name: "rv.disk"
+    version: "0.1.0"
+    caps: [.Fs]
+    deps: [Dep { name: "rv.core" }]
+    ffi: Ffi { symbols: [] }
+}

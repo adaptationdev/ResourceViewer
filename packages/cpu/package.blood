@@ -1,0 +1,9 @@
+/// `rv.cpu`: cumulative busy and total time per logical core, plus the CPU model.
+/// F00 ships the stub; F01 (docs/plan/features/F01-cpu.md) fills in the readers.
+Package {
+    name: "rv.cpu"
+    version: "0.1.0"
+    caps: [.Fs]
+    deps: [Dep { name: "rv.core" }]
+    ffi: Ffi { symbols: [] }
+}

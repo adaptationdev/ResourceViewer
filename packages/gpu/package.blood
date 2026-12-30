@@ -1,0 +1,9 @@
+/// `rv.gpu`: GPU load, memory, temperature and power where the driver allows it.
+/// F00 ships the stub; F10 (docs/plan/features/F10-gpu.md) fills in the readers.
+Package {
+    name: "rv.gpu"
+    version: "0.1.0"
+    caps: [.Fs]
+    deps: [Dep { name: "rv.core" }]
+    ffi: Ffi { symbols: [] }
+}

@@ -1,0 +1,10 @@
+namespace rv.disk
+
+test "stubs are unsupported on every OS" {
+    provide { std.sys.Fs.Empty, rv.disk.Live, rv.disk.volumes.Live } {
+        let activity = try { let _ = rv.core.Disk.read()?; false } catch { rv.core.CollectError.Unsupported => true, _ => false }
+        assert activity
+        let volumes = try { let _ = rv.core.Volumes.read()?; false } catch { rv.core.CollectError.Unsupported => true, _ => false }
+        assert volumes
+    }
+}

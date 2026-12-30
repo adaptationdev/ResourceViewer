@@ -1,0 +1,8 @@
+namespace rv.network
+
+test "stub is unsupported on every OS" {
+    provide { std.sys.Fs.Empty, rv.network.Live } {
+        let unsupported = try { let _ = rv.core.Net.read()?; false } catch { rv.core.CollectError.Unsupported => true, _ => false }
+        assert unsupported
+    }
+}

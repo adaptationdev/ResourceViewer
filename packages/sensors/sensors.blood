@@ -1,0 +1,19 @@
+namespace rv.sensors
+
+// F11 declares the foreign OS calls here as a `shareable extern service Os { ... }`
+// (one op per symbol, each tagged `@target(os: "...")`, mirrored in `ffi.symbols`
+// in package.blood). Blood 0.0.28 rejects an extern service with no functions, so
+// the F00 stub carries the wiring only: `ffi: Ffi { symbols: [] }` in the manifest.
+
+/// Live sensor collector (slow lane). F00 ships a stub that is unsupported on
+/// every OS; F11 adds the readers.
+pub layer Live: rv.core.Sensors needs { std.sys.Fs } {
+    fn read() -> rv.core.SensorReading fails { rv.core.CollectError } {
+        match std.os.target() {
+            .Windows => fail .Unsupported,
+            .Linux => fail .Unsupported,
+            .MacOs => fail .Unsupported,
+            .Wasm => fail .Unsupported,
+        }
+    }
+}

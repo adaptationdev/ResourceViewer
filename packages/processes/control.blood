@@ -1,0 +1,16 @@
+namespace rv.processes.control
+
+/// Live process-control service. F00 ships a stub that refuses every OS;
+/// F05 implements SIGTERM on Unix and `TerminateProcess` on Windows, re-checking
+/// the start time first. Control lives in its own namespace so both services can
+/// name their production layer `Live`, per the naming guide.
+pub layer Live: rv.core.ProcessControl needs { std.sys.Fs } {
+    fn terminate(id: rv.core.ProcessId) fails { rv.core.CollectError } {
+        match std.os.target() {
+            .Windows => fail .Unsupported,
+            .Linux => fail .Unsupported,
+            .MacOs => fail .Unsupported,
+            .Wasm => fail .Unsupported,
+        }
+    }
+}

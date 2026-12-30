@@ -1,0 +1,19 @@
+namespace rv.cpu
+
+// F01 declares the foreign OS calls here as a `shareable extern service Os { ... }`
+// (one op per symbol, each tagged `@target(os: "...")`, mirrored in `ffi.symbols`
+// in package.blood). Blood 0.0.28 rejects an extern service with no functions, so
+// the F00 stub carries the wiring only: `ffi: Ffi { symbols: [] }` in the manifest.
+
+/// Live CPU collector. F00 ships a stub that is unsupported on every OS;
+/// F01 adds the readers behind `read_windows`, `read_linux` and `read_darwin`.
+pub layer Live: rv.core.Cpu needs { std.sys.Fs } {
+    fn read() -> rv.core.CpuReading fails { rv.core.CollectError } {
+        match std.os.target() {
+            .Windows => fail .Unsupported,
+            .Linux => fail .Unsupported,
+            .MacOs => fail .Unsupported,
+            .Wasm => fail .Unsupported,
+        }
+    }
+}

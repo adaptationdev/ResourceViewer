@@ -1,0 +1,8 @@
+namespace rv.gpu
+
+test "stub is unsupported on every OS" {
+    provide { std.sys.Fs.Empty, rv.gpu.Live } {
+        let unsupported = try { let _ = rv.core.Gpus.read()?; false } catch { rv.core.CollectError.Unsupported => true, _ => false }
+        assert unsupported
+    }
+}

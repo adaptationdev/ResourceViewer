@@ -1,0 +1,112 @@
+namespace rv.sampler
+
+/// Lane intervals and the pause switch. Fast: CPU, memory, disk, network.
+/// Medium: processes, GPU. Slow: volumes, sensors.
+@derive(Copy, Eq, Show)
+pub struct Config {
+    pub fast_ms: u64 = 1000
+    pub medium_ms: u64 = 2000
+    pub slow_ms: u64 = 10000
+    pub paused: bool = false
+}
+
+/// What a view can show for one metric: still loading, a value, the reason it is
+/// unavailable, or a value that has gone stale.
+pub enum Reading<T> {
+    Loading
+    Ready { value: T }
+    Unavailable { reason: rv.core.CollectError }
+    Stale { last_ok_s: u64 }
+}
+
+/// Fixed-capacity series of optional points; `None` marks a gap. F00 ships a
+/// simple capped `Vec`; F06 turns it into the real ring buffer.
+pub struct History { priv points: Vec<Option<f32>> = [], priv capacity: u64 = 600 }
+
+pub fn History.with_capacity(capacity: u64) -> History {
+    History { points: Vec.with_capacity<Option<f32>>(capacity), capacity }
+}
+
+/// Appends one point, dropping the oldest when full. F06 makes this O(1).
+pub fn History.push(mut h: History, point: Option<f32>) {
+    if h.points.len() >= h.capacity {
+        let _ = h.points.remove(0) ?? .None
+    }
+    h.points.push(point)
+}
+
+pub fn History.len(h: History) -> u64 { h.points.len() }
+
+/// The newest point, or `None` when the series is empty.
+pub fn History.last(h: History) -> Option<f32> {
+    if h.points.len() == 0 { return .None }
+    h.points[h.points.len() - 1]
+}
+
+/// At most `max_points` points in order, always keeping the running minimum and
+/// maximum so downsampling never hides a spike.
+pub fn History.downsample(h: History, max_points: u64) -> Vec<Option<f32>> {
+    let n = h.points.len()
+    if max_points == 0 { return [] }
+    if n <= max_points { return h.points.clone() }
+    // Two slots are reserved for the extremes; the rest stride evenly,
+    // always including the first and last point.
+    let budget = if max_points <= 2 { max_points } else { max_points - 2 }
+    let picked = std.Set.new<u64>()
+    if budget > 0 {
+        let step = (n - 1).to_f64() / budget.to_f64()
+        let k: u64 = 0
+        while k < budget {
+            let at = (k.to_f64() * step).to_u64()
+            if at > n - 1 { picked.insert(n - 1) } else { picked.insert(at) }
+            k += 1
+        }
+    }
+    let min_i: u64 = 0
+    let min_v: f32 = 0.0
+    let max_i: u64 = 0
+    let max_v: f32 = 0.0
+    let seen = false
+    for i in 0..n {
+        if h.points[i] is .Some(x) {
+            if !seen || x <= min_v { min_v = x; min_i = i }
+            if !seen || x >= max_v { max_v = x; max_i = i }
+            seen = true
+        }
+    }
+    if seen { picked.insert(min_i); picked.insert(max_i) }
+    let out = Vec.with_capacity<Option<f32>>(picked.len())
+    for i in 0..n {
+        if picked.contains(i) { out.push(h.points[i]) }
+    }
+    out
+}
+
+/// Latest readings, rates and per-metric history. The F00 stub keeps nothing:
+/// every getter answers `Loading`. F06 implements the real store.
+pub struct Store {}
+
+pub fn Store.new() -> Store { Store {} }
+
+/// Records one sampler update. The F00 stub keeps nothing.
+pub fn Store.apply(mut s: Store, update: rv.core.Update, now_ns: u64) { }
+
+pub fn Store.cpu(s: Store) -> Reading<rv.core.CpuReading> { .Loading }
+pub fn Store.memory(s: Store) -> Reading<rv.core.MemoryReading> { .Loading }
+pub fn Store.disk(s: Store) -> Reading<rv.core.DiskReading> { .Loading }
+pub fn Store.volumes(s: Store) -> Reading<rv.core.VolumeReading> { .Loading }
+pub fn Store.net(s: Store) -> Reading<rv.core.NetReading> { .Loading }
+pub fn Store.processes(s: Store) -> Reading<rv.core.ProcessReading> { .Loading }
+pub fn Store.gpus(s: Store) -> Reading<rv.core.GpuReading> { .Loading }
+pub fn Store.sensors(s: Store) -> Reading<rv.core.SensorReading> { .Loading }
+
+/// Runs the collectors in background lanes, sending raw updates to `out` until
+/// `stop` is set. The F00 stub runs no collector: it sleeps in slices of at most
+/// 200 ms (so a stop stays quick) and releases the sink on exit. F06 builds the
+/// real lanes with per-lane deadlines and `.Unsupported` back-off.
+pub fn run_lanes(cfg: Config, move out: std.sync.Sink<rv.core.Update>, stop: std.sync.Atomic<bool>) needs { std.tasks.Tasks } {
+    defer std.sync.Sink.release(move out)
+    while !stop.load(.Acquire) {
+        try { std.tasks.sleep(std.time.millis(200))? } catch { _ => return }
+    }
+}

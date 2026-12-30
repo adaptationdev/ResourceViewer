@@ -1,0 +1,20 @@
+namespace rv.processes
+
+// F05 declares the foreign OS calls here as a `shareable extern service Os { ... }`
+// (one op per symbol, each tagged `@target(os: "...")`, mirrored in `ffi.symbols`
+// in package.blood; `apps/bpm/procs/` at tag v0.0.28 is the reference). Blood
+// 0.0.28 rejects an extern service with no functions, so the F00 stub carries
+// the wiring only: `ffi: Ffi { symbols: [] }` in the manifest.
+
+/// Live process-list collector (medium lane). F00 ships a stub that is
+/// unsupported on every OS; F05 adds the readers.
+pub layer Live: rv.core.Processes needs { std.sys.Fs } {
+    fn read() -> rv.core.ProcessReading fails { rv.core.CollectError } {
+        match std.os.target() {
+            .Windows => fail .Unsupported,
+            .Linux => fail .Unsupported,
+            .MacOs => fail .Unsupported,
+            .Wasm => fail .Unsupported,
+        }
+    }
+}

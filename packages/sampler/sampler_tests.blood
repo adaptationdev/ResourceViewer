@@ -1,0 +1,35 @@
+namespace rv.sampler
+
+test "history keeps its capacity and reports the last point" {
+    let h = History.with_capacity(3)
+    History.push(mut h, .Some(1.0))
+    History.push(mut h, .Some(2.0))
+    History.push(mut h, .Some(3.0))
+    History.push(mut h, .Some(4.0))
+    assert History.len(h) == 3
+    assert History.last(h) == .Some(4.0)
+}
+
+test "downsample keeps the minimum and maximum" {
+    let h = History.with_capacity(600)
+    for i in 0..100 {
+        let point: Option<f32> = if i == 97 { .Some(99.0) } else if i == 3 { .Some(-5.0) } else { .Some(i.to_f32() / 200.0) }
+        History.push(mut h, point)
+    }
+    let out = History.downsample(h, 10)
+    assert out.len() <= 10
+    let has_min = false
+    let has_max = false
+    for p in out.view_of() {
+        if p == .Some(-5.0) { has_min = true }
+        if p == .Some(99.0) { has_max = true }
+    }
+    assert has_min && has_max
+}
+
+test "store stub stays loading" {
+    let s = Store.new()
+    Store.apply(mut s, .Failed { metric: .Cpu, error: .Unsupported }, 0)
+    assert Store.cpu(s) is .Loading
+    assert Store.sensors(s) is .Loading
+}

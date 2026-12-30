@@ -4,7 +4,7 @@ Integrator only. Values: `todo`, `active`, `review`, `merged`, `blocked`.
 
 | ID | Status | Branch | PR | Notes |
 |---|---|---|---|---|
-| F00 | active | `feat/F00-foundation` | | Started 2026-12-30, main checkout. Agent: foundation session. Do not edit the repo while active. |
+| F00 | active | `feat/F00-foundation` | | **In progress 2026-12-30, main checkout, session A. Do not edit `packages/**`, `apps/**`, `workspace.blood`, `tools/**`, `.github/**` until F00 merges.** Already written and passing check+test: workspace.blood, packages/{core,cpu,memory,disk,network,processes,gpu,sensors,sampler}. In progress: widgets, settings, apps/probe, apps/desktop, tools, CI. F01+ starts from worktrees after F00 merges. |
 | F01 | todo | `feat/F01-cpu` | | |
 | F02 | todo | `feat/F02-memory` | | |
 | F03 | todo | `feat/F03-disk` | | |

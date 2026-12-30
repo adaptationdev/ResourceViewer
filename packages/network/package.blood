@@ -1,0 +1,9 @@
+/// `rv.network`: received and sent bytes per interface.
+/// F00 ships the stub; F04 (docs/plan/features/F04-network.md) fills in the readers.
+Package {
+    name: "rv.network"
+    version: "0.1.0"
+    caps: [.Fs]
+    deps: [Dep { name: "rv.core" }]
+    ffi: Ffi { symbols: [] }
+}
