@@ -1,19 +1,70 @@
 namespace rv.memory
 
-// F02 declares the foreign OS calls here as a `shareable extern service Os { ... }`
-// (one op per symbol, each tagged `@target(os: "...")`, mirrored in `ffi.symbols`
-// in package.blood). Blood 0.0.28 rejects an extern service with no functions, so
-// the F00 stub carries the wiring only: `ffi: Ffi { symbols: [] }` in the manifest.
-
-/// Live memory collector. F00 ships a stub that is unsupported on every OS;
-/// F02 adds the readers behind `read_windows`, `read_linux` and `read_darwin`.
-pub layer Live: rv.core.Memory needs { std.sys.Fs } {
+/// Live memory collector. Total and available are required: without both the read fails.
+/// Cached and swap are optional: when their source fails or contradicts itself they are
+/// `None`, and the rest of the reading stays valid.
+pub layer Live: rv.core.Memory needs { std.sys.Fs, WinOs, DarwinOs } {
     fn read() -> rv.core.MemoryReading fails { rv.core.CollectError } {
         match std.os.target() {
-            .Windows => fail .Unsupported,
-            .Linux => fail .Unsupported,
-            .MacOs => fail .Unsupported,
+            .Windows => read_windows()?,
+            .Linux => read_linux()?,
+            .MacOs => read_darwin()?,
             .Wasm => fail .Unsupported,
         }
     }
+}
+
+/// Swap space in bytes. A machine with no swap at all is a real `{ 0, 0 }`; an unknown
+/// amount is `Option.None` around this struct.
+@derive(Copy, Eq, Show)
+pub struct Swap { pub total: u64, pub used: u64 }
+
+/// Every OS ends here. A zero total, or more available than total, is `.Malformed`.
+/// A cached amount above total, or more swap used than exists, becomes `None`.
+pub fn assemble(total: u64, available: u64, cached: Option<u64>, swap: Option<Swap>) -> rv.core.MemoryReading fails { rv.core.CollectError } {
+    if total == 0 || available > total { fail .Malformed }
+    let out = rv.core.MemoryReading { total, available }
+    if cached is .Some(c) {
+        if c <= total { out.cached = .Some(c) }
+    }
+    if swap is .Some(s) {
+        if s.used <= s.total {
+            out.swap_total = .Some(s.total)
+            out.swap_used = .Some(s.used)
+        }
+    }
+    out
+}
+
+/// Little-endian `u32` at `b[at..at + 4]`, or `None` when the span is short.
+priv fn le_u32(b: [u8], at: u64) -> Option<u32> {
+    if at > b.len() || b.len() - at < 4 { return .None }
+    let v = b[at].to_u32()
+        | (b[at + 1].to_u32() << 8)
+        | (b[at + 2].to_u32() << 16)
+        | (b[at + 3].to_u32() << 24)
+    .Some(v)
+}
+
+/// Little-endian `u64` at `b[at..at + 8]`, or `None` when the span is short.
+priv fn le_u64(b: [u8], at: u64) -> Option<u64> {
+    if at > b.len() || b.len() - at < 8 { return .None }
+    let lo = le_u32(b, at)?
+    let hi = le_u32(b, at + 4)?
+    .Some(lo.to_u64() | (hi.to_u64() << 32))
+}
+
+/// `a + b`, or `None` when the sum would wrap.
+priv fn checked_add(a: u64, b: u64) -> Option<u64> {
+    if a > std.u64.MAX - b { .None } else { .Some(a + b) }
+}
+
+/// `a * b`, or `None` when the product would wrap.
+priv fn checked_mul(a: u64, b: u64) -> Option<u64> {
+    if b != 0 && a > std.u64.MAX / b { .None } else { .Some(a * b) }
+}
+
+/// A page size is a power of two of at least 4096 on every supported OS.
+priv fn is_page_size(n: u64) -> bool {
+    n >= 4096 && (n & (n - 1)) == 0
 }

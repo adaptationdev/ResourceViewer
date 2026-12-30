@@ -1,9 +1,254 @@
 namespace rv.memory
 
-test "stub is unsupported on every OS" {
-    provide { std.sys.Fs.Empty, rv.memory.Live } {
-        // The stub never reads anything: every OS answers `.Unsupported`, never a fake value.
-        let err: Option<rv.core.CollectError> = try { let _ = rv.core.Memory.read()?; .None } catch { e => .Some(e) }
-        assert err is .Some(.Unsupported)
+// Fixtures are made up. Offsets are written as plain numbers, not as the decoders' constants,
+// so a wrong constant fails here.
+
+priv fn bytes_of(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    b
+}
+
+priv fn meminfo_err(s: str) -> bool {
+    (try decode_meminfo(bytes_of(s).view_of())) is .Err(.Malformed)
+}
+
+/// Every `u32` slot holds a different value, so reading the wrong slot never matches.
+priv fn numbered(len: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(len)
+    for i in 0..len / 4 { b.push_u32_le((7000 + i * 13).to_u32()) }
+    b
+}
+
+/// Page-file record `size`, `in_use`, `peak`, then a 16-byte name descriptor and `tail`
+/// bytes of name text. `next` is written as given.
+priv fn push_pagefile(mut b: std.bytes.Bytes, next: u32, size: u32, in_use: u32, peak: u32, tail: u64) {
+    b.push_u32_le(next)
+    b.push_u32_le(size)
+    b.push_u32_le(in_use)
+    b.push_u32_le(peak)
+    b.push_u16_le(tail.to_u16())
+    b.push_u16_le(tail.to_u16())
+    b.push_u32_le(0)
+    b.push_u64_le(0x1122334455667788)
+    for _i in 0..tail { b.push_byte(0x41) }
+}
+
+test "linux normal meminfo is KiB and ignores look-alike keys" {
+    let text = "MemTotal:       16000000 kB\nMemFree:          900000 kB\nMemAvailable:    9000000 kB\nBuffers:          300000 kB\nCached:          5000000 kB\nSwapCached:         1111 kB\nSwapTotal:       4000000 kB\nSwapFree:        3000000 kB\nHugePages_Total:       0\n"
+    let r = decode_meminfo(bytes_of(text).view_of())?
+    assert r.total == 16_384_000_000
+    assert r.available == 9_216_000_000
+    assert r.cached == .Some(5_120_000_000)
+    assert r.swap_total == .Some(4_096_000_000)
+    assert r.swap_used == .Some(1_024_000_000)
+}
+
+test "linux SwapCached alone is not Cached" {
+    let r = decode_meminfo(bytes_of("MemTotal: 10 kB\nMemAvailable: 5 kB\nSwapCached: 3 kB\n").view_of())?
+    assert r.cached is .None
+}
+
+test "linux missing keys are None or malformed, never zero" {
+    assert meminfo_err("")
+    assert meminfo_err("MemAvailable: 5 kB\n")
+    assert meminfo_err("MemTotal: 10 kB\nMemFree: 5 kB\n")
+    let r = decode_meminfo(bytes_of("MemTotal: 10 kB\nMemAvailable: 5 kB\nSwapTotal: 8 kB\n").view_of())?
+    assert r.cached is .None
+    assert r.swap_total is .None
+    assert r.swap_used is .None
+    let s = decode_meminfo(bytes_of("MemTotal: 10 kB\nMemAvailable: 5 kB\nSwapFree: 8 kB\n").view_of())?
+    assert s.swap_total is .None
+    assert s.swap_used is .None
+}
+
+test "linux without swap is a real zero" {
+    let r = decode_meminfo(bytes_of("MemTotal: 10 kB\nMemAvailable: 5 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n").view_of())?
+    assert r.swap_total == .Some(0)
+    assert r.swap_used == .Some(0)
+}
+
+test "linux overflow, bad numbers, repeats and cut lines are malformed" {
+    // 2^64 does not parse. 2^54 KiB parses and is 2^64 bytes.
+    assert meminfo_err("MemTotal: 18446744073709551616 kB\nMemAvailable: 5 kB\n")
+    assert meminfo_err("MemTotal: 18014398509481984 kB\nMemAvailable: 5 kB\n")
+    assert meminfo_err("MemTotal: 10 kB\nMemAvailable: 5 kB\nCached: 18014398509481984 kB\n")
+    let top = decode_meminfo(bytes_of("MemTotal: 18014398509481983 kB\nMemAvailable: 5 kB\n").view_of())?
+    assert top.total == 18_446_744_073_709_550_592
+    assert meminfo_err("MemTotal: -10 kB\nMemAvailable: 5 kB\n")
+    assert meminfo_err("MemTotal: kB\nMemAvailable: 5 kB\n")
+    assert meminfo_err("MemTotal: 10 MB\nMemAvailable: 5 kB\n")
+    assert meminfo_err("MemTotal: 10 kB\nMemTotal: 10 kB\nMemAvailable: 5 kB\n")
+    // The text stops inside a number: 98 is not the value.
+    assert meminfo_err("MemTotal: 100 kB\nMemAvailable: 98")
+    assert meminfo_err("MemTotal")
+}
+
+test "linux contradictions" {
+    assert meminfo_err("MemTotal: 10 kB\nMemAvailable: 11 kB\n")
+    let r = decode_meminfo(bytes_of("MemTotal: 10 kB\nMemAvailable: 5 kB\nCached: 11 kB\nSwapTotal: 4 kB\nSwapFree: 5 kB\n").view_of())?
+    assert r.cached is .None
+    assert r.swap_total is .None
+    assert r.swap_used is .None
+}
+
+test "assemble refuses impossible totals and keeps the limits" {
+    assert (try assemble(0, 0, .None, .None)) is .Err(.Malformed)
+    assert (try assemble(10, 11, .None, .None)) is .Err(.Malformed)
+    let r = assemble(10, 10, .Some(10), .Some(Swap { total: 7, used: 7 }))?
+    assert r == rv.core.MemoryReading { total: 10, available: 10, cached: .Some(10), swap_total: .Some(7), swap_used: .Some(7) }
+    let s = assemble(10, 1, .None, .Some(Swap { total: 7, used: 8 }))?
+    assert s.swap_total is .None
+    assert s.swap_used is .None
+}
+
+test "windows memory status reads the physical fields only" {
+    let b = numbered(64)
+    b.put_u64_le(8, 34_000_000_000)
+    b.put_u64_le(16, 12_000_000_000)
+    assert decode_memory_status(b.view_of()) == .Some(Physical { total: 34_000_000_000, available: 12_000_000_000 })
+    assert decode_memory_status(numbered(60).view_of()) is .None
+    assert decode_memory_status(numbered(0).view_of()) is .None
+}
+
+test "windows performance info scales the cache by the page size" {
+    let b = numbered(104)
+    b.put_u64_le(48, 1000)
+    b.put_u64_le(80, 16384)
+    assert decode_performance_info(b.view_of()) == .Some(CacheInfo { page_size: 16384, cached: 16_384_000 })
+    assert decode_performance_info(b.view_of()[0..100]) is .None
+    b.put_u64_le(48, 0x4000000000000)
+    assert decode_performance_info(b.view_of()) is .None
+    b.put_u64_le(48, 1000)
+    b.put_u64_le(80, 0)
+    assert decode_performance_info(b.view_of()) is .None
+    b.put_u64_le(80, 5000)
+    assert decode_performance_info(b.view_of()) is .None
+}
+
+test "windows page files are added up across uneven records" {
+    let one = std.bytes.Bytes.new()
+    push_pagefile(mut one, 0, 1000, 250, 600, 24)
+    assert decode_pagefiles(one.view_of(), 4096) == .Some(Swap { total: 4_096_000, used: 1_024_000 })
+    let b = std.bytes.Bytes.new()
+    push_pagefile(mut b, 56, 1000, 250, 600, 24)
+    push_pagefile(mut b, 72, 20, 3, 9, 40)
+    push_pagefile(mut b, 0, 7, 1, 2, 0)
+    assert decode_pagefiles(b.view_of(), 4096) == .Some(Swap { total: 4_206_592, used: 1_040_384 })
+    assert decode_pagefiles(b.view_of(), 16384) == .Some(Swap { total: 16_826_368, used: 4_161_536 })
+}
+
+test "windows page files above 4 GiB do not wrap" {
+    let b = std.bytes.Bytes.new()
+    push_pagefile(mut b, 32, 0xFFFFFFFF, 0xFFFFFFFF, 0, 0)
+    push_pagefile(mut b, 0, 0xFFFFFFFF, 1, 0, 0)
+    assert decode_pagefiles(b.view_of(), 4096) == .Some(Swap { total: 35_184_372_080_640, used: 17_592_186_044_416 })
+}
+
+test "windows no page file is zero, a damaged list is None" {
+    let empty = std.bytes.Bytes.new()
+    assert decode_pagefiles(empty.view_of(), 4096) == .Some(Swap { total: 0, used: 0 })
+    assert decode_pagefiles(empty.view_of(), 0) is .None
+    let b = std.bytes.Bytes.new()
+    push_pagefile(mut b, 56, 1000, 250, 600, 24)
+    push_pagefile(mut b, 0, 20, 3, 9, 0)
+    assert decode_pagefiles(b.view_of(), 4096) is .Some(_)
+    // The second record is cut, then missing.
+    assert decode_pagefiles(b.view_of()[0..87], 4096) is .None
+    assert decode_pagefiles(b.view_of()[0..56], 4096) is .None
+    assert decode_pagefiles(b.view_of()[0..31], 4096) is .None
+    // Links that stay inside the record, or leave the buffer.
+    b.put_u32_le(0, 8)
+    assert decode_pagefiles(b.view_of(), 4096) is .None
+    b.put_u32_le(0, 0xFFFFFFFF)
+    assert decode_pagefiles(b.view_of(), 4096) is .None
+    // A link into the same record would read plausible zeros there.
+    let inside = std.bytes.Bytes.zeroed(64)
+    inside.put_u32_le(0, 16)
+    assert decode_pagefiles(inside.view_of(), 4096) is .None
+    // More in use than the file holds.
+    let over = std.bytes.Bytes.new()
+    push_pagefile(mut over, 0, 10, 11, 11, 0)
+    assert decode_pagefiles(over.view_of(), 4096) is .None
+}
+
+test "windows written length is checked before it is trusted" {
+    let zeros = std.bytes.Bytes.zeroed(64)
+    assert pagefile_span(zeros.view_of(), 0) == .Some(0)
+    assert pagefile_span(zeros.view_of(), 64) == .Some(64)
+    assert pagefile_span(zeros.view_of(), 65) is .None
+    zeros.put_u32_le(4, 9)
+    assert pagefile_span(zeros.view_of(), 0) is .None
+}
+
+test "darwin available counts speculative pages once" {
+    let b = numbered(160)
+    b.put_u32_le(0, 5000)
+    b.put_u32_le(88, 300)
+    b.put_u32_le(92, 1000)
+    b.put_u32_le(136, 20000)
+    // 5000 - 1000 + 20000 + 300 pages.
+    let want = Reclaimable { available: 398_131_200, cached: 332_595_200 }
+    assert decode_vm_statistics(b.view_of(), 16384) == .Some(want)
+    // An older kernel fills 38 of the 40 units. 24 units end before the external count.
+    assert decode_vm_statistics(b.view_of()[0..152], 16384) == .Some(want)
+    assert decode_vm_statistics(b.view_of()[0..148], 16384) is .None
+    assert decode_vm_statistics(b.view_of()[0..96], 16384) is .None
+    assert decode_vm_statistics(b.view_of(), 0) is .None
+    b.put_u32_le(92, 5001)
+    assert decode_vm_statistics(b.view_of(), 16384) is .None
+}
+
+test "darwin largest page counts do not wrap" {
+    let b = std.bytes.Bytes.zeroed(160)
+    b.put_u32_le(0, 0xFFFFFFFF)
+    b.put_u32_le(88, 0xFFFFFFFF)
+    b.put_u32_le(136, 0xFFFFFFFF)
+    assert decode_vm_statistics(b.view_of(), 4096) == .Some(Reclaimable { available: 52_776_558_120_960, cached: 35_184_372_080_640 })
+    assert decode_vm_statistics(b.view_of(), 0x8000000000000000) is .None
+}
+
+test "darwin swap and memory size" {
+    let b = numbered(32)
+    b.put_u64_le(0, 3_221_225_472)
+    b.put_u64_le(8, 2_000_000_000)
+    b.put_u64_le(16, 1_221_225_472)
+    assert decode_swap_usage(b.view_of()) == .Some(Swap { total: 3_221_225_472, used: 1_221_225_472 })
+    assert decode_swap_usage(b.view_of()[0..24]) is .None
+    assert decode_swap_usage(std.bytes.Bytes.zeroed(32).view_of()) == .Some(Swap { total: 0, used: 0 })
+    let m = std.bytes.Bytes.new()
+    m.push_u64_le(17_179_869_184)
+    assert decode_memsize(m.view_of()) == .Some(17_179_869_184)
+    assert decode_memsize(m.view_of()[0..4]) is .None
+    assert decode_memsize(m.view_of()[0..0]) is .None
+}
+
+test "failures keep their class" {
+    assert io_to_collect(std.sys.io(.NotFound, "/proc/meminfo")) is .Unsupported
+    assert io_to_collect(std.sys.io(.Denied, "/proc/meminfo")) is .Denied
+    assert io_to_collect(std.sys.io(.NotPermitted, "/proc/meminfo")) is .Denied
+    assert io_to_collect(std.sys.io(.Other { code: 5 }, "/proc/meminfo")) == .Os { code: 5 }
+    assert errno_to_collect(2) is .Unsupported
+    assert errno_to_collect(1) is .Denied
+    assert errno_to_collect(13) is .Denied
+    assert errno_to_collect(12) == .Os { code: 12 }
+}
+
+test "windows live read is complete and consistent" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.sys.Fs.Empty, rv.memory.WinOs, rv.memory.DarwinOs, rv.memory.Live } {
+        let first = rv.core.Memory.read()?
+        assert first.total > 0
+        assert first.available > 0
+        assert first.available <= first.total
+        assert first.cached is .Some(_)
+        // Both or neither. A machine without a page file still answers with zero.
+        assert first.swap_total is .Some(_)
+        assert first.swap_used is .Some(_)
+        for _i in 0..200 {
+            let next = rv.core.Memory.read()?
+            assert next.total == first.total
+            assert next.available <= next.total
+        }
     }
 }

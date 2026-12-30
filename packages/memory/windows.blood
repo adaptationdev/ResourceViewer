@@ -1,0 +1,151 @@
+/// Windows memory. Layouts are the x64 and arm64 ones, checked with `offsetof` against
+/// Windows SDK 10.0.26100 (`sysinfoapi.h`, `psapi.h`) and, for the page-file record, the
+/// `phnt` headers (`ntexapi.h`), because the SDK does not declare it.
+///
+/// - Total and available: `GlobalMemoryStatusEx`. Its page-file fields are the commit limit,
+///   not swap, and are not used.
+/// - Page size and cached: `K32GetPerformanceInfo`. `SystemCache` is documented as the standby
+///   list plus the system working set. Standby pages also count as available.
+/// - Swap: `NtQuerySystemInformation(SystemPageFileInformation)`, one record per page file,
+///   counted in pages. It needs no elevation.
+namespace rv.memory
+
+/// `sizeof(MEMORYSTATUSEX)`.
+priv const WIN_STATUS_BYTES: u64 = 64
+priv const WIN_OFF_TOTAL_PHYS: u64 = 8
+priv const WIN_OFF_AVAIL_PHYS: u64 = 16
+/// `sizeof(PERFORMANCE_INFORMATION)` on 64-bit Windows.
+priv const WIN_PERF_BYTES: u64 = 104
+priv const WIN_OFF_SYSTEM_CACHE: u64 = 48
+priv const WIN_OFF_PAGE_SIZE: u64 = 80
+/// `SystemPageFileInformation`.
+priv const WIN_PAGEFILE_CLASS: u32 = 18
+/// `sizeof(SYSTEM_PAGEFILE_INFORMATION)`: four `ULONG`s and a `UNICODE_STRING`.
+/// The file name's text follows the record.
+priv const WIN_PAGEFILE_BYTES: u64 = 32
+priv const WIN_OFF_NEXT: u64 = 0
+priv const WIN_OFF_SIZE: u64 = 4
+priv const WIN_OFF_IN_USE: u64 = 8
+priv const WIN_STATUS_INFO_LENGTH_MISMATCH: u32 = 0xC0000004
+priv const WIN_STATUS_BUFFER_TOO_SMALL: u32 = 0xC0000023
+priv const WIN_ERROR_ACCESS_DENIED: u32 = 5
+/// Windows allows 16 page files; each record is 32 bytes plus a path.
+priv const WIN_PAGEFILE_CAP: u64 = 1_048_576
+
+/// Foreign calls for the Windows reading. The program root provides this service.
+pub shareable extern service WinOs {
+    @target(os: "windows")
+    priv fn get_last_error() -> u32 = "GetLastError";
+    @target(os: "windows")
+    priv fn global_memory_status_ex(@ptr mut status: [u8]) -> i32 = "GlobalMemoryStatusEx";
+    @target(os: "windows")
+    priv fn get_performance_info(@ptr mut info: [u8], cb: u32) -> i32 = "K32GetPerformanceInfo";
+    @target(os: "windows")
+    priv fn nt_query_system_information(class: u32, @ptr mut buf: [u8], len: u32, mut ret_len: u32) -> u32 = "NtQuerySystemInformation";
+}
+
+/// Physical memory in bytes.
+@derive(Copy, Eq, Show)
+pub struct Physical { pub total: u64, pub available: u64 }
+
+/// Page size in bytes, and the system cache in bytes.
+@derive(Copy, Eq, Show)
+pub struct CacheInfo { pub page_size: u64, pub cached: u64 }
+
+/// `MEMORYSTATUSEX` as total and available physical bytes. `None` when it is not 64 bytes.
+pub fn decode_memory_status(b: [u8]) -> Option<Physical> {
+    if b.len() != WIN_STATUS_BYTES { return .None }
+    .Some(Physical { total: le_u64(b, WIN_OFF_TOTAL_PHYS)?, available: le_u64(b, WIN_OFF_AVAIL_PHYS)? })
+}
+
+/// `PERFORMANCE_INFORMATION` as page size and cached bytes. `None` when it is not 104 bytes,
+/// when the page size is not one, or when the cache overflows in bytes.
+pub fn decode_performance_info(b: [u8]) -> Option<CacheInfo> {
+    if b.len() != WIN_PERF_BYTES { return .None }
+    let page_size = le_u64(b, WIN_OFF_PAGE_SIZE)?
+    if !is_page_size(page_size) { return .None }
+    let cached = checked_mul(le_u64(b, WIN_OFF_SYSTEM_CACHE)?, page_size)?
+    .Some(CacheInfo { page_size, cached })
+}
+
+/// Sum of every `SYSTEM_PAGEFILE_INFORMATION` record in `b`, which must be exactly the bytes
+/// the kernel wrote. No bytes means no page file: a real zero. `None` when a record or its
+/// link leaves the buffer, a link points inside its own record, a file uses more than its
+/// size, or a sum overflows. Links only move forward, so the walk always ends.
+pub fn decode_pagefiles(b: [u8], page_size: u64) -> Option<Swap> {
+    if !is_page_size(page_size) { return .None }
+    if b.len() == 0 { return .Some(Swap { total: 0, used: 0 }) }
+    let total: u64 = 0
+    let used: u64 = 0
+    let at: u64 = 0
+    while true {
+        if at > b.len() || b.len() - at < WIN_PAGEFILE_BYTES { return .None }
+        let size = le_u32(b, at + WIN_OFF_SIZE)?.to_u64()
+        let in_use = le_u32(b, at + WIN_OFF_IN_USE)?.to_u64()
+        if in_use > size { return .None }
+        total = checked_add(total, checked_mul(size, page_size)?)?
+        used = checked_add(used, checked_mul(in_use, page_size)?)?
+        let next = le_u32(b, at + WIN_OFF_NEXT)?.to_u64()
+        if next == 0 { break }
+        if next < WIN_PAGEFILE_BYTES { return .None }
+        at += next
+    }
+    .Some(Swap { total, used })
+}
+
+/// The length a successful query wrote to `buf`. `None` when the reported length does not fit,
+/// or when it says nothing was written but the buffer, zeroed before the call, has data.
+pub fn pagefile_span(buf: [u8], written: u64) -> Option<u64> {
+    if written > buf.len() { return .None }
+    if written == 0 {
+        for x in buf { if x != 0 { return .None } }
+    }
+    .Some(written)
+}
+
+priv fn read_windows() -> rv.core.MemoryReading needs { WinOs } fails { rv.core.CollectError } {
+    if !(std.os.target() is .Windows) { fail .Unsupported }
+    let status = std.bytes.Bytes.zeroed(WIN_STATUS_BYTES)
+    // `dwLength` must hold the size before the call.
+    status.put_u32_le(0, WIN_STATUS_BYTES.to_u32())
+    let view = status.slice_mut(0, WIN_STATUS_BYTES)
+    if WinOs.global_memory_status_ex(mut view) == 0 {
+        let code = WinOs.get_last_error()
+        if code == WIN_ERROR_ACCESS_DENIED { fail .Denied }
+        fail .Os { code: code.to_i64() }
+    }
+    let .Some(phys) = decode_memory_status(status.view_of()) else { fail .Malformed }
+    let info = win_cache_info()
+    let swap: Option<Swap> = if info is .Some(i) { win_swap(i.page_size) } else { .None }
+    let cached: Option<u64> = if info is .Some(i) { .Some(i.cached) } else { .None }
+    assemble(phys.total, phys.available, cached, swap)?
+}
+
+priv fn win_cache_info() -> Option<CacheInfo> needs { WinOs } {
+    if !(std.os.target() is .Windows) { return .None }
+    let buf = std.bytes.Bytes.zeroed(WIN_PERF_BYTES)
+    buf.put_u32_le(0, WIN_PERF_BYTES.to_u32())
+    let view = buf.slice_mut(0, WIN_PERF_BYTES)
+    if WinOs.get_performance_info(mut view, WIN_PERF_BYTES.to_u32()) == 0 { return .None }
+    decode_performance_info(buf.view_of())
+}
+
+/// Every page file together, or `None` when the query fails. The buffer grows while the
+/// kernel says it is too small, so a partial list is never decoded.
+priv fn win_swap(page_size: u64) -> Option<Swap> needs { WinOs } {
+    if !(std.os.target() is .Windows) { return .None }
+    let cap: u64 = 1024
+    while cap <= WIN_PAGEFILE_CAP {
+        let buf = std.bytes.Bytes.zeroed(cap)
+        let written: u32 = 0
+        let view = buf.slice_mut(0, cap)
+        let status = WinOs.nt_query_system_information(WIN_PAGEFILE_CLASS, mut view, cap.to_u32(), mut written)
+        if status == 0 {
+            let used = pagefile_span(buf.view_of(), written.to_u64())?
+            return decode_pagefiles(buf.view_of()[0..used], page_size)
+        }
+        if status != WIN_STATUS_INFO_LENGTH_MISMATCH && status != WIN_STATUS_BUFFER_TOO_SMALL { return .None }
+        cap *= 4
+    }
+    .None
+}

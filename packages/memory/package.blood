@@ -1,9 +1,27 @@
 /// `rv.memory`: total, available, cached and swap bytes.
-/// F00 ships the stub; F02 (docs/plan/features/F02-memory.md) fills in the readers.
+/// Readers: Linux `/proc/meminfo`, Windows `GlobalMemoryStatusEx` with the page-file list,
+/// macOS `hw.memsize`, `host_statistics64` and `vm.swapusage`. Decoders are pure
+/// functions over bytes.
 Package {
     name: "rv.memory"
     version: "0.1.0"
     caps: [.Fs]
     deps: [Dep { name: "rv.core" }]
-    ffi: Ffi { symbols: [] }
+    ffi: Ffi {
+        symbols: [
+            "GetLastError",
+            "GlobalMemoryStatusEx",
+            "K32GetPerformanceInfo",
+            "NtQuerySystemInformation",
+            "dlsym",
+            "host_page_size",
+            "host_statistics64",
+            "mach_host_self",
+            "mach_port_deallocate",
+            "memcpy",
+            "sysctlbyname",
+        ]
+        // Direct import: a library layer cannot make an `@indirect` call.
+        windows: Link { libs: ["ntdll"] }
+    }
 }

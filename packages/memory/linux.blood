@@ -1,0 +1,76 @@
+/// Linux memory from `/proc/meminfo`. The keys and their order come from
+/// `meminfo_proc_show` in the kernel's `fs/proc/meminfo.c`; `show_val_kb` prints pages
+/// shifted to KiB and followed by ` kB`.
+///
+/// `MemAvailable` is the kernel's own estimate of what programs can still allocate without
+/// swapping. `Cached` is the page cache without `Buffers`, `SwapCached` or slab, so it is
+/// smaller than the `buff/cache` column of `free`.
+namespace rv.memory
+
+/// The real file is about 1.5 KiB. More than this is refused.
+priv const MEMINFO_CAP: u64 = 65536
+
+/// `/proc/meminfo` text as a reading. `MemTotal` and `MemAvailable` are required. A missing
+/// `Cached`, `SwapTotal` or `SwapFree` is `None`. A wanted key that repeats, has a bad number,
+/// lacks the `kB` unit (a line cut short) or overflows in bytes is `.Malformed`.
+pub fn decode_meminfo(b: [u8]) -> rv.core.MemoryReading fails { rv.core.CollectError } {
+    if b.len() > MEMINFO_CAP { fail .Malformed }
+    let .Some(total) = meminfo_bytes(b, "MemTotal")? else { fail .Malformed }
+    let .Some(available) = meminfo_bytes(b, "MemAvailable")? else { fail .Malformed }
+    let cached = meminfo_bytes(b, "Cached")?
+    let swap: Option<Swap> = match (meminfo_bytes(b, "SwapTotal")?, meminfo_bytes(b, "SwapFree")?) {
+        (.Some(all), .Some(free)) => if free <= all { .Some(Swap { total: all, used: all - free }) } else { .None },
+        _ => .None,
+    }
+    assemble(total, available, cached, swap)?
+}
+
+priv fn read_linux() -> rv.core.MemoryReading needs { std.sys.Fs } fails { rv.core.CollectError } {
+    if !(std.os.target() is .Linux) { fail .Unsupported }
+    let text = try { std.sys.Fs.read("/proc/meminfo")? } catch { e => fail io_to_collect(e) }
+    decode_meminfo(text.view_of())?
+}
+
+/// Bytes named by the one line that starts with `key` and a colon. `None` when no line does.
+priv fn meminfo_bytes(b: [u8], key: str) -> Option<u64> fails { rv.core.CollectError } {
+    let found: Option<u64> = .None
+    let at: u64 = 0
+    while at < b.len() {
+        let end = at
+        while end < b.len() && b[end] != '\n' { end += 1 }
+        let colon = at + key.len()
+        if colon < end && b[colon] == ':' && b[at..colon].eq(key) {
+            if found is .Some(_) { fail .Malformed }
+            let .Some(n) = kib_value(b[colon + 1..end]) else { fail .Malformed }
+            found = .Some(n)
+        }
+        at = end + 1
+    }
+    found
+}
+
+/// Bytes in a `   123 kB` field, or `None` when it is not exactly that or overflows.
+priv fn kib_value(b: [u8]) -> Option<u64> {
+    let i: u64 = 0
+    while i < b.len() && b[i] == ' ' { i += 1 }
+    let first = i
+    let n: u64 = 0
+    while i < b.len() && b[i] >= '0' && b[i] <= '9' {
+        n = checked_add(checked_mul(n, 10)?, (b[i] - '0').to_u64())?
+        i += 1
+    }
+    if i == first || !b[i..b.len()].eq(" kB") { return .None }
+    checked_mul(n, 1024)
+}
+
+/// A failed read of the OS text source. Only a missing file is `.Unsupported`. Kinds that
+/// carry no errno use `.Os { code: -1 }`.
+priv fn io_to_collect(e: std.sys.IoError) -> rv.core.CollectError {
+    match e.kind {
+        .NotFound => .Unsupported,
+        .Denied | .NotPermitted => .Denied,
+        .Invalid | .UnexpectedEof => .Malformed,
+        .Other { code } => .Os { code: code.to_i64() },
+        _ => .Os { code: -1 },
+    }
+}

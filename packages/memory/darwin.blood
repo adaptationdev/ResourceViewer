@@ -1,0 +1,173 @@
+/// macOS memory. Layouts and behaviour are from Apple's XNU source: `osfmk/mach/vm_statistics.h`
+/// (`vm_statistics64`), `osfmk/mach/host_info.h` (flavors and counts), `osfmk/kern/host.c`
+/// (`vm_stats`), `bsd/sys/sysctl.h` (`xsw_usage`), `bsd/kern/kern_mib.c` (`hw.memsize`).
+/// Offsets were checked by compiling the struct with `offsetof`. Nothing here has run on a Mac.
+///
+/// Available = free - speculative + external + purgeable, in pages:
+///
+/// - `free_count` already includes speculative pages (`vm_stats` adds them), and speculative
+///   pages are file-backed, so `external_page_count` includes them too
+///   (`vm_page_speculate` in `osfmk/vm/vm_resident.c`). They are subtracted once.
+/// - `external_page_count` is file-backed memory, which can be dropped or written back.
+/// - `purgeable_count` is memory its owner marked as disposable.
+/// - `inactive_count` is not used. It mixes file pages, already counted, with program memory
+///   that must be compressed or swapped before it can be reused.
+///
+/// Cached = external + purgeable, the reusable part that is not free.
+///
+/// The kernel may answer `host_statistics64` from a cached copy when a program asks many
+/// times in a short window. That copy is an older real value.
+namespace rv.memory
+
+/// `HOST_VM_INFO64`.
+priv const DARWIN_VM_INFO64: i32 = 4
+/// `sizeof(vm_statistics64)`, and `HOST_VM_INFO64_COUNT` in `integer_t` units.
+priv const DARWIN_VM_BYTES: u64 = 160
+priv const DARWIN_VM_COUNT: u32 = 40
+/// `HOST_VM_INFO64_REV1_COUNT` in bytes: the first revision with `external_page_count`.
+priv const DARWIN_VM_REV1_BYTES: u64 = 152
+priv const DARWIN_OFF_FREE: u64 = 0
+priv const DARWIN_OFF_PURGEABLE: u64 = 88
+priv const DARWIN_OFF_SPECULATIVE: u64 = 92
+priv const DARWIN_OFF_EXTERNAL: u64 = 136
+/// `sizeof(struct xsw_usage)`: total, avail and used as `u64`, then page size and a flag.
+priv const DARWIN_SWAP_BYTES: u64 = 32
+priv const DARWIN_OFF_SWAP_TOTAL: u64 = 0
+priv const DARWIN_OFF_SWAP_USED: u64 = 16
+priv const DARWIN_KERN_SUCCESS: i32 = 0
+/// `RTLD_DEFAULT` from `<dlfcn.h>`, the pointer value `(void *)-2`.
+priv const DARWIN_RTLD_DEFAULT: u64 = 0xFFFFFFFFFFFFFFFE
+
+/// Non-null Darwin pointer. `NULL` is `Option`'s `None`.
+@derive(Copy)
+@repr(transparent)
+priv struct RawPtr { priv addr: u64 }
+
+/// Foreign calls for the macOS reading. Mach calls return 0 on success and a positive code
+/// on failure; `sysctlbyname` returns -1 and sets `errno`.
+pub shareable extern service DarwinOs {
+    @target(os: "macos")
+    priv fn mach_host_self() -> u32 = "mach_host_self";
+    @target(os: "macos")
+    priv fn mach_port_deallocate(task: u32, name: u32) -> i32 = "mach_port_deallocate";
+    @target(os: "macos")
+    priv fn host_page_size(host: u32, mut size: u64) -> i32 = "host_page_size";
+    @target(os: "macos")
+    priv fn host_statistics64(host: u32, flavor: i32, @ptr mut info: [u8], mut count: u32) -> i32 = "host_statistics64";
+    @target(os: "macos")
+    priv fn dlsym(handle: u64, name: std.ffi.CStr) -> Option<RawPtr> = "dlsym";
+    @target(os: "macos")
+    priv fn memcpy_out(@ptr mut dst: [u8], src: Option<RawPtr>, n: u64) -> Option<RawPtr> = "memcpy";
+    @target(os: "macos")
+    priv fn sysctlbyname(
+        name: std.ffi.CStr,
+        @ptr mut oldp: [u8],
+        mut oldlen: u64,
+        newp: Option<RawPtr>,
+        newlen: u64,
+    ) -> i32 fails { std.os.Errno } = "sysctlbyname";
+}
+
+/// Available and cached bytes.
+@derive(Copy, Eq, Show)
+pub struct Reclaimable { pub available: u64, pub cached: u64 }
+
+/// `vm_statistics64` bytes as available and cached memory. `b` must be only the bytes the
+/// kernel filled. `None` when it stops before `external_page_count`, the page size is not
+/// one, or there are more speculative than free pages.
+pub fn decode_vm_statistics(b: [u8], page_size: u64) -> Option<Reclaimable> {
+    if b.len() < DARWIN_VM_REV1_BYTES || !is_page_size(page_size) { return .None }
+    let free = le_u32(b, DARWIN_OFF_FREE)?.to_u64()
+    let speculative = le_u32(b, DARWIN_OFF_SPECULATIVE)?.to_u64()
+    let external = le_u32(b, DARWIN_OFF_EXTERNAL)?.to_u64()
+    let purgeable = le_u32(b, DARWIN_OFF_PURGEABLE)?.to_u64()
+    if speculative > free { return .None }
+    let cached = external + purgeable
+    .Some(Reclaimable {
+        available: checked_mul(free - speculative + cached, page_size)?,
+        cached: checked_mul(cached, page_size)?,
+    })
+}
+
+/// `struct xsw_usage`, already in bytes. macOS creates swap files on demand, so a zero total
+/// is a real value. `None` when the length is wrong.
+pub fn decode_swap_usage(b: [u8]) -> Option<Swap> {
+    if b.len() != DARWIN_SWAP_BYTES { return .None }
+    .Some(Swap { total: le_u64(b, DARWIN_OFF_SWAP_TOTAL)?, used: le_u64(b, DARWIN_OFF_SWAP_USED)? })
+}
+
+/// `hw.memsize`, a 64-bit byte count. `None` when the length is wrong.
+pub fn decode_memsize(b: [u8]) -> Option<u64> {
+    if b.len() != 8 { return .None }
+    le_u64(b, 0)
+}
+
+priv fn read_darwin() -> rv.core.MemoryReading needs { DarwinOs } fails { rv.core.CollectError } {
+    if !(std.os.target() is .MacOs) { fail .Unsupported }
+    let size = darwin_sysctl(c"hw.memsize", 8)?
+    let .Some(total) = decode_memsize(size.view_of()) else { fail .Malformed }
+    let memory = darwin_reclaimable()?
+    let swap: Option<Swap> = match try darwin_sysctl(c"vm.swapusage", DARWIN_SWAP_BYTES) {
+        .Ok(b) => decode_swap_usage(b.view_of()),
+        .Err(_) => .None,
+    }
+    assemble(total, memory.available, .Some(memory.cached), swap)?
+}
+
+/// One fixed-size `sysctl` value, cut to the length the kernel wrote.
+priv fn darwin_sysctl(name: std.ffi.CStr, cap: u64) -> std.bytes.Bytes needs { DarwinOs } fails { rv.core.CollectError } {
+    if !(std.os.target() is .MacOs) { fail .Unsupported }
+    let buf = std.bytes.Bytes.zeroed(cap)
+    let len = cap
+    let view = buf.slice_mut(0, cap)
+    try { let _ = DarwinOs.sysctlbyname(name, mut view, mut len, .None, 0)? } catch {
+        std.os.Errno { code } => fail errno_to_collect(code),
+    }
+    if len > cap { fail .Malformed }
+    buf.truncate(len)
+    buf
+}
+
+/// `ENOENT` (2) is a name this kernel lacks. `EPERM` (1) and `EACCES` (13) are refusals.
+priv fn errno_to_collect(code: i32) -> rv.core.CollectError {
+    if code == 2 { return .Unsupported }
+    if code == 1 || code == 13 { return .Denied }
+    .Os { code: code.to_i64() }
+}
+
+priv fn darwin_reclaimable() -> Reclaimable needs { DarwinOs } fails { rv.core.CollectError } {
+    if !(std.os.target() is .MacOs) { fail .Unsupported }
+    // Resolved first: a failure here must not leave the host port behind.
+    let task = darwin_task_port()?
+    let host = DarwinOs.mach_host_self()
+    if host == 0 { fail .Unsupported }
+    defer { let _ = DarwinOs.mach_port_deallocate(task, host) }
+    // The kernel's page size, which these counts use. The process page size can differ
+    // under Rosetta.
+    let page_size: u64 = 0
+    let kr = DarwinOs.host_page_size(host, mut page_size)
+    if kr != DARWIN_KERN_SUCCESS { fail .Os { code: kr.to_i64() } }
+    let buf = std.bytes.Bytes.zeroed(DARWIN_VM_BYTES)
+    let count = DARWIN_VM_COUNT
+    let view = buf.slice_mut(0, DARWIN_VM_BYTES)
+    let vr = DarwinOs.host_statistics64(host, DARWIN_VM_INFO64, mut view, mut count)
+    if vr != DARWIN_KERN_SUCCESS { fail .Os { code: vr.to_i64() } }
+    // `count` comes back as the number of 4-byte units the kernel filled.
+    if count > DARWIN_VM_COUNT { fail .Malformed }
+    let .Some(out) = decode_vm_statistics(buf.view_of()[0..count.to_u64() * 4], page_size) else { fail .Malformed }
+    out
+}
+
+/// The process task port. `mach_task_self_` is a global variable, not a function
+/// (`mach_task_self()` in `<mach/mach_init.h>` is a macro that reads it), so its address
+/// comes from `dlsym` and its four bytes are copied out. It is not deallocated.
+priv fn darwin_task_port() -> u32 needs { DarwinOs } fails { rv.core.CollectError } {
+    if !(std.os.target() is .MacOs) { fail .Unsupported }
+    let .Some(var_ptr) = DarwinOs.dlsym(DARWIN_RTLD_DEFAULT, c"mach_task_self_") else { fail .Unsupported }
+    let buf = std.bytes.Bytes.zeroed(4)
+    let dst = buf.slice_mut(0, 4)
+    let _ = DarwinOs.memcpy_out(mut dst, .Some(var_ptr), 4)
+    let .Some(port) = le_u32(buf.view_of(), 0) else { fail .Malformed }
+    if port == 0 { fail .Unsupported }
+    port
+}
