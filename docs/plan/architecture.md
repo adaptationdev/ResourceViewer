@@ -30,7 +30,7 @@ Dependencies point one way: `core` <- collectors, sampler, widgets, settings <- 
 
 ## Contract
 
-[reference/core.blood.txt](reference/core.blood.txt) is the source for `packages/core/core.blood`. It passed check, tests and lint. Main points:
+[reference/core.blood.txt](reference/core.blood.txt) was the planning source for `packages/core/core.blood`. It passed check, tests and lint during planning; F00 copied it into the package and added `@derive(std.Json)` to every reading type (and `Update`/`Metric`) so `rv.probe --json` can print them — that JSON shape is part of the frozen contract. Main points:
 
 - One `service` per metric with `read()`, failing with `CollectError`.
 - Readings hold cumulative counters and `taken_ns` from the monotonic clock.

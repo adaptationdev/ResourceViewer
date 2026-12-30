@@ -4,7 +4,7 @@ Integrator only. Values: `todo`, `active`, `review`, `merged`, `blocked`.
 
 | ID | Status | Branch | PR | Notes |
 |---|---|---|---|---|
-| F00 | active | `feat/F00-foundation` | | **In progress 2026-12-30, main checkout, session A. Do not edit `packages/**`, `apps/**`, `workspace.blood`, `tools/**`, `.github/**` until F00 merges.** Already written and passing check+test: workspace.blood, packages/{core,cpu,memory,disk,network,processes,gpu,sensors,sampler}. In progress: widgets, settings, apps/probe, apps/desktop, tools, CI. F01+ starts from worktrees after F00 merges. |
+| F00 | review | `feat/F00-foundation` | | Done on main 2026-12-30 (session A, main checkout): workspace, core (+Json), 7 collectors, sampler/widgets/settings stubs, probe, desktop shell+9 views, tools/verify, CI, worktree trial OK. Waiting on: CI green on 3 OSes + fresh reviewer approval. F01+ may start preparing worktrees only after F00 is marked merged. |
 | F01 | todo | `feat/F01-cpu` | | |
 | F02 | todo | `feat/F02-memory` | | |
 | F03 | todo | `feat/F03-disk` | | |

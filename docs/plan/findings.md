@@ -2,6 +2,15 @@
 
 Tested on Windows 11 x64 with an RTX 3060, Blood 0.0.28, Clang and Visual Studio installed.
 
+## Added by F00 (same day)
+
+| Question | Result |
+|---|---|
+| Does an empty `shareable extern service` compile? | No: `expected an extern service function`. Collector stubs carry `ffi: Ffi { symbols: [] }` in the manifest only; each feature agent adds the extern service with its first symbol. |
+| `Runner.next` callback shapes? | `draw` takes `(WinId, S, View)` — add a 3-param adapter for the shell's 2-param draw. `update` takes `(mut S, move Msg, mut Cmds) -> ()`, while `ui.dispatch_with`/`ui.input_with` (tests) want `(mut S, move Msg, move Cmds) -> Cmds`. |
+| Does the desktop app open on Windows? | Yes: shell with sidebar and 9 stub pages, closes in 78 ms after `WM_CLOSE`. |
+| Do two worktrees merge cleanly over the F00 layout? | Yes: cpu and memory worktrees checked in parallel and merged with no conflict. |
+
 ## Proven
 
 | Question | Result |

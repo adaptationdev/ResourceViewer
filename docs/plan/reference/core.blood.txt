@@ -1,5 +1,8 @@
 /// Shared contract between collectors, the sampler and the UI. Raw readings only: rates are
 /// derived from two readings by pure functions, so collectors never keep previous values.
+/// [Planning snapshot. The live contract is packages/core/core.blood; F00 copied this file
+/// there and added @derive(std.Json) to every reading type so `rv.probe --json` can print
+/// them. That JSON shape is part of the frozen contract.]
 namespace rv.core
 
 @derive(Copy, Eq, Show)
