@@ -1,0 +1,12 @@
+# Blood build cache
+.blood/
+
+# Local build output
+out/
+
+# Binaries
+*.exe
+*.pdb
+*.dll
+*.so
+*.dylib

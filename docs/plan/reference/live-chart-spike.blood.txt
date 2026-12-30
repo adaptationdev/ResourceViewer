@@ -1,0 +1,76 @@
+namespace arch
+
+shareable extern service Win {
+    @target(os: "windows")
+    fn system_times(mut idle: u64, mut kernel: u64, mut user: u64) -> i32 = "GetSystemTimes"
+}
+
+@derive(Copy, Eq) pub struct Sample { cpu: f32 = 0.0 }
+@derive(Copy, Eq) pub enum Msg { Poll }
+pub struct State { hist: Vec<f32> = [], n: u64 = 0 }
+
+fn sampler(ch: std.sync.Channel<Sample>, stop: std.sync.Atomic<bool>) needs { Win, std.tasks.Tasks } {
+    let pi: u64 = 0
+    let pt: u64 = 0
+    while !stop.load(.Acquire) {
+        let idle: u64 = 0
+        let kernel: u64 = 0
+        let user: u64 = 0
+        let _ = Win.system_times(mut idle, mut kernel, mut user)
+        let total = kernel + user
+        if pt > 0 && total > pt {
+            let busy = (total - pt) - (idle - pi)
+            let _ = ch.try_send(Sample { cpu: busy.to_f32() / (total - pt).to_f32() })
+        }
+        pi = idle
+        pt = total
+        try { std.tasks.sleep(std.time.millis(200))? } catch { _ => return }
+    }
+}
+
+fn draw(_id: ui.app.Main, s: State, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(24.0) })
+    let last = if s.hist.len() > 0 { s.hist[s.hist.len() - 1] } else { 0.0 }
+    v.col("root", ui.Box { h: .Fill, gap: 12.0, style: root }) { mut v =>
+        v.text("cpu", "CPU ${(last * 100.0).to_u64()}%  samples ${s.n}", ui.StyleId.none())
+        v.canvas("chart", ui.Size { w: 360.0, h: 120.0 }) { mut c, _t =>
+            for i in 1..s.hist.len() {
+                let a = ui.canvas.Pt.new((i - 1).to_f32() * 6.0, 118.0 - s.hist[i - 1] * 116.0)
+                let b = ui.canvas.Pt.new(i.to_f32() * 6.0, 118.0 - s.hist[i] * 116.0)
+                c.line(a, b, ui.canvas.StrokeStyle { width: 2.0, ink: t.text })
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, Win, std.tasks.PoolTasks } {
+        let ch: std.sync.Channel<Sample> = std.sync.Channel.new(64)
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let task = fork { sampler(ch, stop) }
+            let r = ui.app.Runner.open<ui.app.Main, Msg>()
+            let s = State {}
+            while r.next(mut s,
+                { _s, mut sh =>
+                    sh.window(ui.app.MAIN, "Arch spike", 420.0, 240.0)
+                    sh.every("poll", std.time.millis(100), .Poll)
+                }, draw, { mut _s, move _m, mut _c => () }) {
+                let fresh = false
+                while true {
+                    match ch.try_recv() {
+                        .Ok(x) => { s.hist.push(x.cpu); s.n += 1; fresh = true; if s.hist.len() > 60 { let _ = s.hist.remove(0) ?? 0.0 } }
+                        .Err(_) => break
+                    }
+                }
+                if fresh { r.invalidate(ui.app.MAIN) }
+            }
+            r.close()
+            stop.store(true, .Release)
+            std.tasks.Task.join_ok(move task)
+        }
+        std.sync.Channel.release(move ch)
+        0
+    }
+}
