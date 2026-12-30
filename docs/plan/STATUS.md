@@ -4,14 +4,14 @@ Integrator only. Values: `todo`, `active`, `review`, `merged`, `blocked`.
 
 | ID | Status | Branch | PR | Notes |
 |---|---|---|---|---|
-| F00 | merged | | | Merged to main 2026-12-30 (session A, main checkout, through 25f98d5). Contract frozen after a fresh-session adversarial review and a delta re-check: "CONTRACT: approved", all 11 findings fixed. CI removed by the owner before it ever ran; verification is `tools/verify` per OS. Acceptance met except the owner-waived CI item. Wave 1 (F06, F07, F01, F05 first, then F02, F03, F04) is ready to start on the owner's word; do not start it before then. |
-| F01 | todo | `feat/F01-cpu` | | |
+| F00 | merged | | | Merged to main 2026-12-30 (session A, main checkout, through 25f98d5). Contract frozen after a fresh-session adversarial review and a delta re-check: "CONTRACT: approved", all 11 findings fixed. CI removed by the owner before it ever ran; verification is `tools/verify` per OS. Acceptance met except the owner-waived CI item. Wave 1 (F06, F07, F01, F05 first, then F02, F03, F04) started on the owner's word on 2026-12-30 with F06, F07, F01 and F05; F02, F03 and F04 wait for the owner's word. |
+| F01 | merged | `feat/F01-cpu` | #1 | Verified on Windows 11 (42 tests). Linux and macOS code is cross-lowered only, never executed; the macOS 10,000-read check is open. Possible contract change: optional core index in `CoreTicks`, because a Linux hotplug swap with an equal core count pairs the wrong cores. |
 | F02 | todo | `feat/F02-memory` | | |
 | F03 | todo | `feat/F03-disk` | | |
 | F04 | todo | `feat/F04-network` | | |
-| F05 | todo | `feat/F05-processes` | | |
-| F06 | todo | `feat/F06-sampler` | | |
-| F07 | todo | `feat/F07-ui-shell` | | |
+| F05 | active | `feat/F05-processes` | | Needs an independent review before merge. |
+| F06 | active | `feat/F06-sampler` | | |
+| F07 | active | `feat/F07-ui-shell` | #2 | Changes requested after the first review. Main colour is the icon teal (owner decision, 2026-12-30). |
 | F08 | todo | `feat/F08-metric-views` | | |
 | F09 | todo | `feat/F09-process-view` | | |
 | F10 | todo | `feat/F10-gpu` | | |
