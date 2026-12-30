@@ -12,14 +12,14 @@ Integrator only. Values: `todo`, `active`, `review`, `merged`, `blocked`.
 | F05 | merged | `feat/F05-processes` | #4 | Independent review done and all required changes applied. Verified on Windows 11 (96 tests, about 400 processes in 38 to 54 ms). Linux and macOS never executed. For F09: warn that ending a process loses unsaved work and that ending a critical one while elevated can crash Windows; cap the shown command length; commands can hold secrets. Later: pidfd on Linux. |
 | F06 | merged | `feat/F06-sampler` | #5 | Verified on Windows 11 (61 tests). Lanes were tested with fake collectors only. Known limit: a device replaced by another of the same name between two readings can show one wrong point. |
 | F07 | merged | `feat/F07-ui-shell` | #2 | Verified on Windows 11 (77 tests, real window, 0.26% of one core idle on stub pages). 150% scaling not tested. Main colour is the icon teal (owner decision, 2026-12-30): views use `rv.widgets.palette`, not `ui.Theme`. For F08: pass the store and theme to the nine view draws, give charts the full history, add unit labels. For F08: `metric_states` copies every reading twice per 100 ms wake (0.33% of a core with 400 processes, debug build); add a `Store` accessor that returns only the state. With real processes the idle app uses 1.66% of a core in a debug build and 1.04% in release, against a 2% limit. |
-| F08 | todo | `feat/F08-metric-views` | | |
-| F09 | todo | `feat/F09-process-view` | | |
-| F10 | todo | `feat/F10-gpu` | | |
+| F08 | active | `feat/F08-metric-views` | | |
+| F09 | active | `feat/F09-process-view` | | |
+| F10 | active | `feat/F10-gpu` | | |
 | F11 | todo | `feat/F11-sensors` | | |
-| F12 | todo | `feat/F12-settings` | | |
+| F12 | active | `feat/F12-settings` | | |
 | F13 | todo | `feat/F13-hardening` | | |
 | F14 | todo | `feat/F14-release` | | |
 
 ## Wave 1 closed (2026-12-30)
 
-Checked on Windows 11 from `main` at `ef7b750`: `tools/verify.ps1` passes with 159 tests, and the release build of the desktop app ran for 30 s with all merged collectors: 1.3% of one core, 137 MB working set, closed in 254 ms. The views are still stubs, so the cost with live charts must be measured in F08. Wave 2 waits for the owner's word.
+Checked on Windows 11 from `main` at `ef7b750`: `tools/verify.ps1` passes with 159 tests, and the release build of the desktop app ran for 30 s with all merged collectors: 1.3% of one core, 137 MB working set, closed in 254 ms. The views are still stubs, so the cost with live charts must be measured in F08. The owner started wave 2 the same day: F08, F09, F10 and F12 first, F11 when a slot is free. Before it, the integrator connected the views to the store and to `rv.desktop.Shared`.

@@ -9,8 +9,8 @@ pub enum Msg { Poke }
 @derive(Copy)
 pub struct State { pub pokes: u64 = 0 }
 
-pub fn draw(s: State, mut v: ui.View<Msg>) {
-    let t = ui.Theme.dark()
+pub fn draw(s: State, app: rv.desktop.Shared, _store: rv.sampler.Store, mut v: ui.View<Msg>) {
+    let t = rv.widgets.palette(rv.desktop.Shared.dark(app))
     let title = v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_SEMIBOLD) })
     let muted = v.style(ui.Style { color: .Some(t.muted) })
     v.col("disk", ui.Box { gap: 8.0 }) { mut v =>
@@ -20,7 +20,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     }
 }
 
-pub fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+pub fn on(mut s: State, mut _app: rv.desktop.Shared, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
     match move msg {
         .Poke => s.pokes += 1,
     }

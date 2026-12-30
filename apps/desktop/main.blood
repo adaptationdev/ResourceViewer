@@ -13,7 +13,7 @@ fn draw_window(_id: ui.app.Main, s: State, mut v: ui.View<Msg>) {
 }
 
 fn shell(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
-    sh.window_with(ui.app.MAIN, "Resource Viewer", window_spec(s.dark))
+    sh.window_with(ui.app.MAIN, "Resource Viewer", window_spec(Shared.dark(s.shared)))
 }
 
 pub fn main() -> u8 {

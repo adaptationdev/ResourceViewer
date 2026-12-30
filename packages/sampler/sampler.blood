@@ -36,6 +36,10 @@ pub enum Reading<T> {
     Stale { last_ok_s: u64 }
 }
 
+/// Which `Reading` variant a metric shows, without its value.
+@derive(Copy, Eq, Show)
+pub enum Phase { Loading, Ready, Unavailable, Stale }
+
 /// Fixed ring of optional points. `None` is a gap. `push` is O(1) and stops
 /// allocating once `capacity` points have been stored.
 pub struct History {
@@ -317,6 +321,14 @@ fn present<T: std.Clone>(slot: Slot<T>, as_of_ns: u64, after_ns: u64) -> Reading
             else { .Ready { value: value.clone() } }
         }
         .Failed { error, .. } => .Unavailable { reason: error }
+    }
+}
+
+fn slot_phase<T>(slot: Slot<T>, as_of_ns: u64, after_ns: u64) -> Phase {
+    match slot {
+        .Empty => .Loading
+        .Value { at_ns, .. } => if is_stale(as_of_ns, at_ns, after_ns) { .Stale } else { .Ready }
+        .Failed { .. } => .Unavailable
     }
 }
 
@@ -1046,6 +1058,22 @@ pub fn Store.gpus(s: Store) -> Reading<rv.core.GpuReading> {
 }
 pub fn Store.sensors(s: Store) -> Reading<rv.core.SensorReading> {
     present(s.sensors, s.as_of_ns, stale_after_ns(s.cfg, .Sensors))
+}
+
+/// The phase of one metric. It copies nothing, unlike the accessors above, so use it
+/// when the value is not needed.
+pub fn Store.phase(s: Store, metric: rv.core.Metric) -> Phase {
+    let after = stale_after_ns(s.cfg, metric)
+    match metric {
+        .Cpu => slot_phase(s.cpu, s.as_of_ns, after)
+        .Memory => slot_phase(s.memory, s.as_of_ns, after)
+        .Disk => slot_phase(s.disk, s.as_of_ns, after)
+        .Volumes => slot_phase(s.volumes, s.as_of_ns, after)
+        .Net => slot_phase(s.net, s.as_of_ns, after)
+        .Processes => slot_phase(s.processes, s.as_of_ns, after)
+        .Gpus => slot_phase(s.gpus, s.as_of_ns, after)
+        .Sensors => slot_phase(s.sensors, s.as_of_ns, after)
+    }
 }
 
 /// The error from the latest failed read, if that is still the latest outcome.

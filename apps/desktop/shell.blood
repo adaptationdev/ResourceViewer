@@ -4,10 +4,6 @@
 /// F07 owns the window, the theme, keyboard navigation and the live main loop.
 namespace rv.desktop
 
-/// One page per sidebar entry, in sidebar order.
-@derive(Copy, Eq, Show)
-pub enum Page { Overview, Cpu, Memory, Disk, Network, Gpu, Processes, Sensors, Settings }
-
 pub const PAGES: [str; 9] = [
     "Overview", "CPU", "Memory", "Disk", "Network", "GPU", "Processes", "Sensors", "Settings",
 ]
@@ -60,16 +56,10 @@ pub enum Msg {
     Settings(views.settings.Msg)
 }
 
-/// The whole application state: the current page, the theme, the sampler store,
-/// and each view's own state.
-/// `store` is updated on the main thread. Views do not take it yet; passing it
-/// into `views.*.draw` is an integrator change once those signatures grow a store
-/// argument (see the F07 pull request).
+/// The whole application state: what the views share, the sampler store, and each
+/// view's own state. `store` is updated on the main thread; views only read it.
 pub struct State {
-    pub page: Page
-    /// True while the shell uses the dark palette. A bool, not `ui.tokens.Theme`:
-    /// `apps/desktop/package.blood` does not depend on `ui.tokens`, and that file is frozen.
-    pub dark: bool
+    pub shared: Shared
     pub store: rv.sampler.Store
     pub overview: views.overview.State
     pub cpu: views.cpu.State
@@ -84,8 +74,7 @@ pub struct State {
 
 pub fn State.new() -> State {
     State {
-        page: .Overview,
-        dark: true,
+        shared: Shared {},
         store: rv.sampler.Store.new(),
         overview: views.overview.State {},
         cpu: views.cpu.State {},
@@ -99,26 +88,20 @@ pub fn State.new() -> State {
     }
 }
 
-priv fn state_code<T>(r: rv.sampler.Reading<T>) -> u32 {
-    match r {
-        .Loading => 0,
-        .Ready { .. } => 1,
-        .Unavailable { .. } => 2,
-        .Stale { .. } => 3,
-    }
-}
-
-/// The state of all eight metrics, two bits each. The main loop compares it before and
+/// The phase of all eight metrics, two bits each. The main loop compares it before and
 /// after `Store.tick` to know when time alone changed what is on screen.
 pub fn metric_states(s: rv.sampler.Store) -> u32 {
-    let codes = [
-        state_code(rv.sampler.Store.cpu(s)), state_code(rv.sampler.Store.memory(s)),
-        state_code(rv.sampler.Store.disk(s)), state_code(rv.sampler.Store.volumes(s)),
-        state_code(rv.sampler.Store.net(s)), state_code(rv.sampler.Store.processes(s)),
-        state_code(rv.sampler.Store.gpus(s)), state_code(rv.sampler.Store.sensors(s)),
-    ]
+    let metrics: [rv.core.Metric; 8] = [.Cpu, .Memory, .Disk, .Volumes, .Net, .Processes, .Gpus, .Sensors]
     let all = 0u32
-    for c in codes { all = all * 4 + c }
+    for m in metrics {
+        let code: u32 = match rv.sampler.Store.phase(s, m) {
+            .Loading => 0,
+            .Ready => 1,
+            .Unavailable => 2,
+            .Stale => 3,
+        }
+        all = all * 4 + code
+    }
     all
 }
 
@@ -157,7 +140,8 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         v.key(.Char { ch }, ui.Mods { ctrl: true }, .Nav(page))
         v.key(.Char { ch }, ui.Mods { cmd: true }, .Nav(page))
     }
-    let t = rv.widgets.palette(s.dark)
+    let dark = Shared.dark(s.shared)
+    let t = rv.widgets.palette(dark)
     let root = v.style(ui.Style { bg: .Some(t.bg) })
     let side = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.all(12.0) })
     let page_st = v.style(ui.Style { bg: .Some(t.bg), color: .Some(t.text), pad: ui.Insets.all(20.0) })
@@ -169,24 +153,24 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             v.spacer("under_title", .Fill, .Fixed(6.0))
             for i in 0..9u64 {
                 let page = page_at(i)
-                rv.widgets.nav_item(mut v, "nav${i}", PAGES[i], page == s.page, .Nav(page), s.dark)
+                rv.widgets.nav_item(mut v, "nav${i}", PAGES[i], page == s.shared.page, .Nav(page), dark)
             }
             v.space()
-            ui.kit.divider_h(mut v, "rule", if s.dark { .Dark } else { .Light })
-            rv.widgets.switch(mut v, "theme", "Dark theme", s.dark, .ToggleTheme, s.dark)
+            ui.kit.divider_h(mut v, "rule", if dark { .Dark } else { .Light })
+            rv.widgets.switch(mut v, "theme", "Dark theme", dark, .ToggleTheme, dark)
             v.text("keys", "Ctrl or Cmd + 1-9", muted)
         }
         v.col("content", ui.Box { w: .Fill, h: .Fill, style: page_st }) { mut v =>
-            match s.page {
-                .Overview => v.scope("overview", wrap_overview, |mut v| views.overview.draw(s.overview, mut v)),
-                .Cpu => v.scope("cpu", wrap_cpu, |mut v| views.cpu.draw(s.cpu, mut v)),
-                .Memory => v.scope("memory", wrap_memory, |mut v| views.memory.draw(s.memory, mut v)),
-                .Disk => v.scope("disk", wrap_disk, |mut v| views.disk.draw(s.disk, mut v)),
-                .Network => v.scope("network", wrap_network, |mut v| views.network.draw(s.network, mut v)),
-                .Gpu => v.scope("gpu", wrap_gpu, |mut v| views.gpu.draw(s.gpu, mut v)),
-                .Processes => v.scope("processes", wrap_processes, |mut v| views.processes.draw(s.processes, mut v)),
-                .Sensors => v.scope("sensors", wrap_sensors, |mut v| views.sensors.draw(s.sensors, mut v)),
-                .Settings => v.scope("settings", wrap_settings, |mut v| views.settings.draw(s.settings, mut v)),
+            match s.shared.page {
+                .Overview => v.scope("overview", wrap_overview, |mut v| views.overview.draw(s.overview, s.shared, s.store, mut v)),
+                .Cpu => v.scope("cpu", wrap_cpu, |mut v| views.cpu.draw(s.cpu, s.shared, s.store, mut v)),
+                .Memory => v.scope("memory", wrap_memory, |mut v| views.memory.draw(s.memory, s.shared, s.store, mut v)),
+                .Disk => v.scope("disk", wrap_disk, |mut v| views.disk.draw(s.disk, s.shared, s.store, mut v)),
+                .Network => v.scope("network", wrap_network, |mut v| views.network.draw(s.network, s.shared, s.store, mut v)),
+                .Gpu => v.scope("gpu", wrap_gpu, |mut v| views.gpu.draw(s.gpu, s.shared, s.store, mut v)),
+                .Processes => v.scope("processes", wrap_processes, |mut v| views.processes.draw(s.processes, s.shared, s.store, mut v)),
+                .Sensors => v.scope("sensors", wrap_sensors, |mut v| views.sensors.draw(s.sensors, s.shared, s.store, mut v)),
+                .Settings => v.scope("settings", wrap_settings, |mut v| views.settings.draw(s.settings, s.shared, s.store, mut v)),
             }
         }
     }
@@ -197,18 +181,18 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
 pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     match move msg {
         .Nav(p) => {
-            s.page = p
+            s.shared.page = p
             cmds.focus(nav_id(page_index(p)))
         }
-        .ToggleTheme => s.dark = !s.dark,
-        .Overview(m) => cmds.scope(wrap_overview, |mut c| views.overview.on(mut s.overview, move m, mut c)),
-        .Cpu(m) => cmds.scope(wrap_cpu, |mut c| views.cpu.on(mut s.cpu, move m, mut c)),
-        .Memory(m) => cmds.scope(wrap_memory, |mut c| views.memory.on(mut s.memory, move m, mut c)),
-        .Disk(m) => cmds.scope(wrap_disk, |mut c| views.disk.on(mut s.disk, move m, mut c)),
-        .Network(m) => cmds.scope(wrap_network, |mut c| views.network.on(mut s.network, move m, mut c)),
-        .Gpu(m) => cmds.scope(wrap_gpu, |mut c| views.gpu.on(mut s.gpu, move m, mut c)),
-        .Processes(m) => cmds.scope(wrap_processes, |mut c| views.processes.on(mut s.processes, move m, mut c)),
-        .Sensors(m) => cmds.scope(wrap_sensors, |mut c| views.sensors.on(mut s.sensors, move m, mut c)),
-        .Settings(m) => cmds.scope(wrap_settings, |mut c| views.settings.on(mut s.settings, move m, mut c)),
+        .ToggleTheme => s.shared.settings.theme = if Shared.dark(s.shared) { .Light } else { .Dark },
+        .Overview(m) => cmds.scope(wrap_overview, |mut c| views.overview.on(mut s.overview, mut s.shared, move m, mut c)),
+        .Cpu(m) => cmds.scope(wrap_cpu, |mut c| views.cpu.on(mut s.cpu, mut s.shared, move m, mut c)),
+        .Memory(m) => cmds.scope(wrap_memory, |mut c| views.memory.on(mut s.memory, mut s.shared, move m, mut c)),
+        .Disk(m) => cmds.scope(wrap_disk, |mut c| views.disk.on(mut s.disk, mut s.shared, move m, mut c)),
+        .Network(m) => cmds.scope(wrap_network, |mut c| views.network.on(mut s.network, mut s.shared, move m, mut c)),
+        .Gpu(m) => cmds.scope(wrap_gpu, |mut c| views.gpu.on(mut s.gpu, mut s.shared, move m, mut c)),
+        .Processes(m) => cmds.scope(wrap_processes, |mut c| views.processes.on(mut s.processes, mut s.shared, move m, mut c)),
+        .Sensors(m) => cmds.scope(wrap_sensors, |mut c| views.sensors.on(mut s.sensors, mut s.shared, move m, mut c)),
+        .Settings(m) => cmds.scope(wrap_settings, |mut c| views.settings.on(mut s.settings, mut s.shared, move m, mut c)),
     }
 }

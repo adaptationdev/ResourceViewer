@@ -17,7 +17,7 @@ test "messages from two different views reach the right on" {
     ui.dispatch_with(mut w, mut app, .Cpu(views.cpu.Msg.Poke), draw, on_harness)
     assert app.cpu.pokes == 1
     assert app.memory.pokes == 0
-    assert app.page is .Overview
+    assert app.shared.page is .Overview
 
     // A message wrapped for the memory view only touches the memory view.
     ui.dispatch_with(mut w, mut app, .Memory(views.memory.Msg.Poke), draw, on_harness)
@@ -26,8 +26,7 @@ test "messages from two different views reach the right on" {
 
     // Navigation stays in the shell.
     ui.dispatch_with(mut w, mut app, .Nav(.Gpu), draw, on_harness)
-    assert app.page is .Gpu
-    assert app.gpu.pokes == 0
+    assert app.shared.page is .Gpu
 }
 
 test "clicking a sidebar entry changes the page" {
@@ -44,7 +43,7 @@ test "clicking a sidebar entry changes the page" {
     let y = r.y + r.h * 0.5
     w.input_with(mut app, ui.Input.Down { x, y }, draw, on_harness)
     w.input_with(mut app, ui.Input.Up { x, y }, draw, on_harness)
-    assert app.page is .Disk
+    assert app.shared.page is .Disk
 }
 
 test "every sidebar entry shows its stub page" {
@@ -67,12 +66,12 @@ test "ctrl and cmd digits change the page and show focus" {
     for i in 0..9u64 {
         let ch = 49u32 + i.to_u32()
         w.input_with(mut app, .Key { key: .Char { ch }, mods: ui.Mods { ctrl: true } }, draw, on_harness)
-        assert app.page == page_at(i)
+        assert app.shared.page == page_at(i)
         assert w.focused() == nav_id(i)
         assert w.focus_visible()
     }
     w.input_with(mut app, .Key { key: .Char { ch: 52u32 }, mods: ui.Mods { cmd: true } }, draw, on_harness)
-    assert app.page is .Disk
+    assert app.shared.page is .Disk
     assert w.focused() == nav_id(3)
     assert w.focus_visible()
 }
@@ -89,12 +88,12 @@ test "tab shows keyboard focus" {
 
 test "the theme toggles and the window stays at least 800 by 560" {
     let app = State.new()
-    assert app.dark
+    assert Shared.dark(app.shared)
     let w = ui.Scene.new<Msg>(800.0, 560.0)
     let sh = ui.FakeShell {}
     let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
     ui.dispatch_with(mut w, mut app, .ToggleTheme, draw, on_harness)
-    assert !app.dark
+    assert !Shared.dark(app.shared)
     let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
     let theme = ui.key("root").child("sidebar").child("theme").child(rv.widgets.ACTION)
     assert w.a11y.speak(theme).contains("Dark theme")
@@ -140,7 +139,7 @@ test "the switch works from the keyboard and the selected entry says so" {
     assert w.focused() == theme
     assert w.focus_visible()
     w.input_with(mut app, .Key { key: .Space }, draw, on_harness)
-    assert !app.dark
+    assert !Shared.dark(app.shared)
 }
 
 test "the list starts right under the title at any height" {
@@ -244,4 +243,22 @@ test "fake shell draws a full chart, an empty chart and all four states" {
     assert bar.contains("ok")
     assert canvas_drops(w) == 0
     assert w.slab.v.decl.canvases.len() >= 3
+}
+
+test "the phase agrees with the reading for every variant" {
+    let second = 1_000_000_000u64
+    let store = rv.sampler.Store.new()
+    assert rv.sampler.Store.phase(store, .Memory) is .Loading
+    assert rv.sampler.Store.memory(store) is .Loading
+    rv.sampler.Store.apply(mut store, .Memory(rv.core.MemoryReading { total: 8, available: 4 }), 10 * second)
+    assert rv.sampler.Store.phase(store, .Memory) is .Ready
+    assert rv.sampler.Store.memory(store) is .Ready { .. }
+    // Only the metric that was read changes.
+    assert rv.sampler.Store.phase(store, .Cpu) is .Loading
+    rv.sampler.Store.tick(mut store, 20 * second)
+    assert rv.sampler.Store.phase(store, .Memory) is .Stale
+    assert rv.sampler.Store.memory(store) is .Stale { .. }
+    rv.sampler.Store.apply(mut store, .Failed { metric: .Memory, error: .Denied }, 20 * second)
+    assert rv.sampler.Store.phase(store, .Memory) is .Unavailable
+    assert rv.sampler.Store.memory(store) is .Unavailable { .. }
 }

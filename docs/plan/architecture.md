@@ -92,7 +92,7 @@ NVML is loaded at run time. A machine without it is a normal case, not an error.
 
 ## UI
 
-Each view is a file with its own `State`, `Msg`, `draw` and `on`. The shell joins them with `View.scope` and `Cmds.scope`, which translate child messages. F00 creates every view as a stub already connected to the shell, so wave 2 agents never edit the same file.
+Each view is a file with its own `State`, `Msg`, `draw` and `on`. The shell joins them with `View.scope` and `Cmds.scope`, which translate child messages. Every view gets `draw(s, app, store, v)` and `on(s, app, msg, cmds)`: `app` is `rv.desktop.Shared` (page, settings, chart range), which `on` may change, and `store` is read-only. F00 creates every view as a stub already connected to the shell, so wave 2 agents never edit the same file.
 
 ```text
 +-----------+-----------------------------------------+

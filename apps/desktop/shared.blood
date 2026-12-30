@@ -1,0 +1,20 @@
+/// What the shell and every view share. Views read it in `draw` and change it in `on`:
+/// that is how a card opens a page, how charts keep one range, and how settings apply.
+/// Readings and history are not here; they stay in `rv.sampler.Store`.
+namespace rv.desktop
+
+/// One page per sidebar entry, in sidebar order.
+@derive(Copy, Eq, Show)
+pub enum Page { Overview, Cpu, Memory, Disk, Network, Gpu, Processes, Sensors, Settings }
+
+pub struct Shared {
+    pub page: Page = .Overview
+    /// The settings in force. A change applies on the next frame.
+    pub settings: rv.settings.Settings = rv.settings.Settings {}
+    /// The range every chart shows now: 1, 5 or 10 minutes. It starts at
+    /// `settings.chart_minutes`, and changing it does not change that default.
+    pub chart_minutes: u64 = 1
+}
+
+/// Whether the dark palette is in use: `rv.widgets.palette(Shared.dark(app))`.
+pub fn Shared.dark(app: Shared) -> bool { app.settings.theme is .Dark }
