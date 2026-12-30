@@ -9,8 +9,8 @@ Integrator only. Values: `todo`, `active`, `review`, `merged`, `blocked`.
 | F02 | todo | `feat/F02-memory` | | |
 | F03 | todo | `feat/F03-disk` | | |
 | F04 | todo | `feat/F04-network` | | |
-| F05 | active | `feat/F05-processes` | | Needs an independent review before merge. |
-| F06 | active | `feat/F06-sampler` | | |
+| F05 | review | `feat/F05-processes` | #4 | Independent review in progress. |
+| F06 | merged | `feat/F06-sampler` | #5 | Verified on Windows 11 (61 tests). Lanes were tested with fake collectors only. Known limit: a device replaced by another of the same name between two readings can show one wrong point. |
 | F07 | active | `feat/F07-ui-shell` | #2 | Changes requested after the first review. Main colour is the icon teal (owner decision, 2026-12-30). |
 | F08 | todo | `feat/F08-metric-views` | | |
 | F09 | todo | `feat/F09-process-view` | | |
