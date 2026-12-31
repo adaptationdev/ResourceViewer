@@ -672,10 +672,11 @@ test "a full channel drops the new reading" {
 @derive(Copy)
 struct Seen { cpu: u64 = 0, memory: u64 = 0, procs: u64 = 0, gpus: u64 = 0 }
 
-/// Counts updates for `for_ns`, or until `cpus` CPU readings have arrived in total.
-fn watch(ch: std.sync.Channel<rv.core.Update>, mut seen: Seen, cpus: u64, for_ns: u64) {
+/// Counts updates for `for_ns`, or until `n` CPU and `n` memory readings have arrived in total.
+/// It waits for both, because each lane wakes by itself.
+fn watch(ch: std.sync.Channel<rv.core.Update>, mut seen: Seen, n: u64, for_ns: u64) {
     let started = std.perf.now_ns()
-    while seen.cpu < cpus && std.perf.now_ns().saturating_sub(started) < for_ns {
+    while (seen.cpu < n || seen.memory < n) && std.perf.now_ns().saturating_sub(started) < for_ns {
         let got = ch.recv_timeout(5_000_000)
         match move got {
             .Ok(item) => match item {
@@ -692,7 +693,7 @@ fn watch(ch: std.sync.Channel<rv.core.Update>, mut seen: Seen, cpus: u64, for_ns
 }
 
 @timeout(ms: 6000)
-test "a new interval reaches the fast lane within 200 ms, in the middle of a long wait" {
+test "a new interval reaches the fast lane in the middle of a long wait" {
     provide { std.tasks.PoolTasks, std.sys.Clock.Live, QuietCpu, QuietMemory, QuietDisk, QuietNet, QuietProcesses, UnsupportedGpus, QuietVolumes, QuietSensors } {
         let ch = std.sync.Channel.new<rv.core.Update>(256)
         let stop = std.sync.Atomic.new(false)
@@ -707,11 +708,11 @@ test "a new interval reaches the fast lane within 200 ms, in the middle of a lon
             // The live value counts, not the one in the config.
             assert seen.cpu == 1
             // The first sample is over 500 ms old, so the next one is due at once.
-            let changed = std.perf.now_ns()
             fast.store(500, .Release)
-            watch(ch, mut seen, 2, 1_000_000_000)
+            // The old wait had over 4 s left, so 2 s tells them apart even on a busy computer.
+            // The exact limit of 200 ms is in the test of `wake_ns` below.
+            watch(ch, mut seen, 2, 2_000_000_000)
             assert seen.cpu == 2
-            assert std.perf.now_ns().saturating_sub(changed) < 260_000_000
             // A longer interval holds the lane back just as fast.
             fast.store(5_000, .Release)
             watch(ch, mut seen, 99, 900_000_000)
@@ -795,4 +796,12 @@ test "ten minutes fit at every interval the settings offer" {
         assert History.len(Store.net_rx_history(changed, "nic-a") ?? History.with_capacity(0)) == cap
         assert History.len(Store.core_history(changed, 0) ?? History.with_capacity(0)) == cap
     }
+}
+
+test "a lane never sleeps over 200 ms before it looks at its interval again" {
+    let second = 1_000_000_000u64
+    assert wake_ns(0, 5 * second, false) == 200_000_000
+    assert wake_ns(0, 5 * second, true) == 200_000_000
+    assert wake_ns(0, second / 10, false) == second / 10
+    assert wake_ns(second, second, false) == 0
 }

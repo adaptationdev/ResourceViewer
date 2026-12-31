@@ -170,7 +170,7 @@ fn sensor_card(store: rv.sampler.Store) -> Option<rv.widgets.MetricCard> {
     if rv.sampler.Store.phase(store, .Sensors) is .Stale { return .Some(state_card("Sensors", store, .Sensors)) }
     let .Ready { value } = rv.sampler.Store.sensors(store) else { return .None }
     if value.battery is .Some(b) {
-        let power = match b.charging { .Some(true) => "charging", .Some(false) => "on battery", .None => "power source unknown" }
+        let power = match b.charging { .Some(true) => "charging", .Some(false) => "not charging", .None => "power source unknown" }
         return .Some(rv.widgets.MetricCard { title: "Battery", value: rv.widgets.format_percent(b.ratio), secondary: power })
     }
     let hot: Option<f32> = .None
