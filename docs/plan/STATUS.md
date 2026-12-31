@@ -17,8 +17,8 @@ Integrator only. Values: `todo`, `active`, `review`, `merged`, `blocked`.
 | F10 | merged | `feat/F10-gpu` | #13 | Verified on Windows 11 with an RTX 3060 (271 tests; load 44.5% against 45.4% in nvidia-smi, memory and temperature match). Power in watts is not met: it needs NVML, which needs `std.Unsafe` in the app; the owner can still decide, see `packages/gpu/README.md`. Leak check by 2,100 counted reads, not by one hour. Untested: Intel, AMD on Windows, several GPUs, a PC without a GPU driver, Linux and macOS. NVIDIA and Intel on Linux are `Unsupported`. |
 | F11 | merged | `feat/F11-sensors` | #14 | Verified on Windows 11 without a battery (307 tests). No real battery and no real temperature sensor was ever read: Linux, macOS and every battery case are fixtures only. Windows and macOS give no CPU temperature to a normal program, and the page explains it. |
 | F12 | merged | `feat/F12-settings` | #11 | Verified on Windows 11 (211 tests; restart, damaged, newer and read-only files). Linux and macOS not run. At 500 ms the app uses 2.03% of a core before live charts, against a 2% limit; the default of 1 s uses 1.09%. For F13: measure 500 ms again with charts. The UI library does not report a maximised window, so the app guesses from the size. |
-| F13 | active | `feat/F13-hardening` | | |
-| F14 | todo | `feat/F14-release` | | |
+| F13 | merged | `feat/F13-*` | #16-#19 | Verified on Windows 11 (315 tests). Results in `docs/performance.md`. Open: memory grew 1.8 MB between minutes 10 and 60 and was flat after minute 45, so a 3-hour soak follows; the CPU page at 500 ms went over 2% once while other programs were busy; the owner checklist (sleep, scale, USB, network) is not done yet. |
+| F14 | active | `feat/F14-release` | | |
 
 ## Wave 1 closed (2026-12-30)
 
