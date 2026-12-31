@@ -35,7 +35,7 @@ fn dropped(scene: ui.Scene<Msg>) -> u32 {
     n
 }
 
-fn page_body(name: str) -> ui.Id { ui.key("root").child("content").child(name).child("page").child("body") }
+fn page_body(name: str) -> ui.Id { ui.key("window").child("root").child("content").child(name).child("page").child("body") }
 
 fn give(mut app: State, move update: rv.core.Update, at_s: u64) {
     rv.sampler.Store.apply(mut app.store, update, at_s * SEC)

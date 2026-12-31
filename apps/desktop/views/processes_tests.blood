@@ -76,7 +76,7 @@ fn rows_id() -> ui.Id { work_id().child("table").child("body").child("rows") }
 fn row_id(id: rv.core.ProcessId) -> ui.Id { rows_id().child("${id.pid}-${id.start_us}") }
 fn panel_id() -> ui.Id { work_id().child("panel") }
 fn notice_id() -> ui.Id { page_id().child("main").child("notice").child("text") }
-fn dialog_id() -> ui.Id { page_id().child("dialog").child("center").child("middle").child("panel") }
+fn dialog_id() -> ui.Id { dialog_layer().child("dialog").child("center").child("middle").child("panel") }
 
 fn built_rows(w: ui.Scene<rv.desktop.Msg>, a: rv.desktop.State) -> u64 {
     let n: u64 = 0
@@ -310,6 +310,32 @@ test "terminate asks first: Cancel has the focus, and Enter or Escape terminate 
     press(mut w, mut a, .Enter)
     assert a.shared.terminate == .Asked(pid_of(12))
     assert a.processes.dialog is .None
+}
+
+test "the dialog covers the whole window: no shortcut, click or Tab reaches the sidebar" {
+    for (width, height) in [(800.0f32, 560.0f32), (1500.0f32, 900.0f32)] {
+        let a = app_with(many(5))
+        let w = open_at(a, width, height)
+        choose(mut w, mut a, 12)
+        send(mut w, mut a, .AskTerminate)
+        for mods in [ui.Mods { ctrl: true }, ui.Mods { cmd: true }] {
+            w.input_with(mut a, .Key { key: .Char { ch: 49u32 }, mods }, rv.desktop.draw, step_on)
+            assert a.shared.page is .Processes && a.processes.dialog is .Some(_)
+        }
+        for back in [false, true, false] {
+            w.input_with(mut a, .Key { key: .Tab, mods: ui.Mods { shift: back } }, rv.desktop.draw, step_on)
+            assert w.focused() == confirm_id() || w.focused() == cancel_id()
+        }
+        // A click beside the dialog cancels it, and does nothing else.
+        let entry = rect(w, rv.desktop.nav_id(0))
+        assert entry.w > 0.0
+        click(mut w, mut a, entry.x + entry.w * 0.5, entry.y + entry.h * 0.5)
+        assert a.shared.page is .Processes && a.processes.dialog is .None
+        assert a.shared.terminate is .Idle
+        // Without a dialog the shortcut works again.
+        w.input_with(mut a, .Key { key: .Char { ch: 49u32 }, mods: ui.Mods { ctrl: true } }, rv.desktop.draw, step_on)
+        assert a.shared.page is .Overview
+    }
 }
 
 test "the dialog keeps its process when the list behind it changes" {

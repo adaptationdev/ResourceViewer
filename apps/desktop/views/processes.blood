@@ -285,12 +285,13 @@ priv fn list_at(offset: f32, count: u64, body: f32) -> ui.ListAt {
 }
 
 priv fn work_id() -> ui.Id { page_id().child("main").child("work") }
-priv fn page_id() -> ui.Id { ui.key("root").child("content").child("processes").child("page") }
+priv fn page_id() -> ui.Id { ui.key("window").child("root").child("content").child("processes").child("page") }
 /// The keyboard focus target of the table, the terminate button, and the dialog's buttons.
 priv fn list_id() -> ui.Id { work_id().child("table").child("body").child("keys") }
 priv fn terminate_id() -> ui.Id { work_id().child("panel").child("title").child("terminate") }
+priv fn dialog_layer() -> ui.Id { ui.key("window").child("processes") }
 priv fn dialog_buttons() -> ui.Id {
-    page_id().child("dialog").child("center").child("middle").child("panel").child("buttons")
+    dialog_layer().child("dialog").child("center").child("middle").child("panel").child("buttons")
 }
 priv fn cancel_id() -> ui.Id { dialog_buttons().child("cancel") }
 priv fn confirm_id() -> ui.Id { dialog_buttons().child("confirm") }
@@ -707,7 +708,6 @@ pub fn draw(s: State, app: rv.desktop.Shared, store: rv.sampler.Store, mut v: ui
     let notice: Option<str> = match s.request { .Some(t) => notice_text(t, app.terminate), .None => .None }
     let cores = rv.sampler.Store.core_count(store)
     let f = frame_of(v.vp(), stale, notice is .Some(_), s.selected is .Some(_))
-    // The dialog lies over the whole page, so both share one stack.
     v.stack("page", ui.Box { h: .Fill }) { mut v =>
         v.col("main", ui.Box { h: .Fill, gap: GAP }) { mut v =>
             draw_top(s, listed, mut v, p)
@@ -731,8 +731,14 @@ pub fn draw(s: State, app: rv.desktop.Shared, store: rv.sampler.Store, mut v: ui
             }
             v.text_box("caption", "CPU is a share of ${cpu_unit(cores)}.", .Fill, .Fixed(CAPTION_H), text_style(mut v, 12.0, ui.FACE_REGULAR, p.muted))
         }
-        if s.dialog is .Some(t) { draw_dialog(t, !busy(app), dark, mut v, p) }
     }
+}
+
+/// The terminate dialog, when it is open. The shell draws it after everything else, over the
+/// whole window: the engine blocks window shortcuts only behind a dialog of that size.
+pub fn draw_overlay(s: State, app: rv.desktop.Shared, mut v: ui.View<Msg>) {
+    let dark = rv.desktop.Shared.dark(app)
+    if s.dialog is .Some(t) { draw_dialog(t, !busy(app), dark, mut v, rv.widgets.palette(dark)) }
 }
 
 priv fn select(mut s: State, at: u64, body: f32) {

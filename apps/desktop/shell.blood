@@ -132,7 +132,7 @@ fn wrap_sensors(move m: views.sensors.Msg) -> Msg { .Sensors(move m) }
 fn wrap_settings(move m: views.settings.Msg) -> Msg { .Settings(move m) }
 
 fn nav_id(i: u64) -> ui.Id {
-    ui.key("root").child("sidebar").child("nav${i}").child(rv.widgets.ACTION)
+    ui.key("window").child("root").child("sidebar").child("nav${i}").child(rv.widgets.ACTION)
 }
 
 /// Sidebar plus the current page. Digit keys with Ctrl or Cmd select a page.
@@ -152,31 +152,37 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     let page_st = v.style(ui.Style { bg: .Some(t.bg), color: .Some(t.text), pad: ui.Insets.all(20.0) })
     let title = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
     let muted = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) })
-    v.row("root", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
-        v.col("sidebar", ui.Box { w: .Fixed(200.0), h: .Fill, gap: 4.0, style: side }) { mut v =>
-            v.text("app", "Resource Viewer", title)
-            v.spacer("under_title", .Fill, .Fixed(6.0))
-            for i in 0..9u64 {
-                let page = page_at(i)
-                rv.widgets.nav_item(mut v, "nav${i}", PAGES[i], page == s.shared.page, .Nav(page), dark)
+    // One node holds everything: the UI library lays out only the first top-level node.
+    v.stack("window", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.row("root", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
+            v.col("sidebar", ui.Box { w: .Fixed(200.0), h: .Fill, gap: 4.0, style: side }) { mut v =>
+                v.text("app", "Resource Viewer", title)
+                v.spacer("under_title", .Fill, .Fixed(6.0))
+                for i in 0..9u64 {
+                    let page = page_at(i)
+                    rv.widgets.nav_item(mut v, "nav${i}", PAGES[i], page == s.shared.page, .Nav(page), dark)
+                }
+                v.space()
+                ui.kit.divider_h(mut v, "rule", if dark { .Dark } else { .Light })
+                rv.widgets.switch(mut v, "theme", "Dark theme", dark, .ToggleTheme, dark)
+                v.text("keys", "Ctrl or Cmd + 1-9", muted)
             }
-            v.space()
-            ui.kit.divider_h(mut v, "rule", if dark { .Dark } else { .Light })
-            rv.widgets.switch(mut v, "theme", "Dark theme", dark, .ToggleTheme, dark)
-            v.text("keys", "Ctrl or Cmd + 1-9", muted)
+            v.col("content", ui.Box { w: .Fill, h: .Fill, style: page_st }) { mut v =>
+                match s.shared.page {
+                    .Overview => v.scope("overview", wrap_overview, |mut v| views.overview.draw(s.overview, s.shared, s.store, mut v)),
+                    .Cpu => v.scope("cpu", wrap_cpu, |mut v| views.cpu.draw(s.cpu, s.shared, s.store, mut v)),
+                    .Memory => v.scope("memory", wrap_memory, |mut v| views.memory.draw(s.memory, s.shared, s.store, mut v)),
+                    .Disk => v.scope("disk", wrap_disk, |mut v| views.disk.draw(s.disk, s.shared, s.store, mut v)),
+                    .Network => v.scope("network", wrap_network, |mut v| views.network.draw(s.network, s.shared, s.store, mut v)),
+                    .Gpu => v.scope("gpu", wrap_gpu, |mut v| views.gpu.draw(s.gpu, s.shared, s.store, mut v)),
+                    .Processes => v.scope("processes", wrap_processes, |mut v| views.processes.draw(s.processes, s.shared, s.store, mut v)),
+                    .Sensors => v.scope("sensors", wrap_sensors, |mut v| views.sensors.draw(s.sensors, s.shared, s.store, mut v)),
+                    .Settings => v.scope("settings", wrap_settings, |mut v| views.settings.draw(s.settings, s.shared, s.store, mut v)),
+                }
+            }
         }
-        v.col("content", ui.Box { w: .Fill, h: .Fill, style: page_st }) { mut v =>
-            match s.shared.page {
-                .Overview => v.scope("overview", wrap_overview, |mut v| views.overview.draw(s.overview, s.shared, s.store, mut v)),
-                .Cpu => v.scope("cpu", wrap_cpu, |mut v| views.cpu.draw(s.cpu, s.shared, s.store, mut v)),
-                .Memory => v.scope("memory", wrap_memory, |mut v| views.memory.draw(s.memory, s.shared, s.store, mut v)),
-                .Disk => v.scope("disk", wrap_disk, |mut v| views.disk.draw(s.disk, s.shared, s.store, mut v)),
-                .Network => v.scope("network", wrap_network, |mut v| views.network.draw(s.network, s.shared, s.store, mut v)),
-                .Gpu => v.scope("gpu", wrap_gpu, |mut v| views.gpu.draw(s.gpu, s.shared, s.store, mut v)),
-                .Processes => v.scope("processes", wrap_processes, |mut v| views.processes.draw(s.processes, s.shared, s.store, mut v)),
-                .Sensors => v.scope("sensors", wrap_sensors, |mut v| views.sensors.draw(s.sensors, s.shared, s.store, mut v)),
-                .Settings => v.scope("settings", wrap_settings, |mut v| views.settings.draw(s.settings, s.shared, s.store, mut v)),
-            }
+        if s.shared.page is .Processes {
+            v.scope("processes", wrap_processes, |mut v| views.processes.draw_overlay(s.processes, s.shared, mut v))
         }
     }
 }

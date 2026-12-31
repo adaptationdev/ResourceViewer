@@ -41,7 +41,7 @@ test "clicking a sidebar entry changes the page" {
     let sh = ui.FakeShell {}
     let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
 
-    let id = ui.key("root").child("sidebar").child("nav3")
+    let id = ui.key("window").child("root").child("sidebar").child("nav3")
     let at = w.slab.shown.find(id) ?? 999999
     assert at < w.slab.shown.presented.len()
     let r = w.slab.shown.presented[at]
@@ -101,7 +101,7 @@ test "the theme toggles and the window stays at least 800 by 560" {
     ui.dispatch_with(mut w, mut app, .ToggleTheme, draw, on_harness)
     assert !Shared.dark(app.shared)
     let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
-    let theme = ui.key("root").child("sidebar").child("theme").child(rv.widgets.ACTION)
+    let theme = ui.key("window").child("root").child("sidebar").child("theme").child(rv.widgets.ACTION)
     assert w.a11y.speak(theme).contains("Dark theme")
     let spec = window_spec(app.shared)
     assert ui.app.theme_eq(spec.theme, .Light)
@@ -140,7 +140,7 @@ test "the switch works from the keyboard and the selected entry says so" {
     let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
     assert w.a11y.speak(nav_id(0)).contains("selected")
     assert !w.a11y.speak(nav_id(1)).contains("selected")
-    let theme = ui.key("root").child("sidebar").child("theme").child(rv.widgets.ACTION)
+    let theme = ui.key("window").child("root").child("sidebar").child("theme").child(rv.widgets.ACTION)
     for _ in 0..10u64 { w.input_with(mut app, .Key { key: .Tab }, draw, on_harness) }
     assert w.focused() == theme
     assert w.focus_visible()

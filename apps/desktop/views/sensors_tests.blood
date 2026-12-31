@@ -58,7 +58,7 @@ fn tab_to(mut w: ui.Scene<rv.desktop.Msg>, mut a: rv.desktop.State, id: ui.Id) -
     false
 }
 
-fn page() -> ui.Id { ui.key("root").child("content").child("sensors").child("page").child("body") }
+fn page() -> ui.Id { ui.key("window").child("root").child("content").child("sensors").child("page").child("body") }
 fn card() -> ui.Id { page().child("battery").child("facts") }
 fn list() -> ui.Id { page().child("temperatures") }
 fn row(label: str) -> ui.Id { list().child(label) }

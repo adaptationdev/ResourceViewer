@@ -5,7 +5,7 @@ fn on_harness(mut s: rv.desktop.State, move msg: rv.desktop.Msg, move cmds: ui.C
     cmds
 }
 
-fn page_id() -> ui.Id { ui.key("root").child("content").child("settings").child("settings") }
+fn page_id() -> ui.Id { ui.key("window").child("root").child("content").child("settings").child("settings") }
 
 fn option_id(group: str, i: u64) -> ui.Id {
     page_id().child(group).child("choices").child("choice${i}").child(rv.widgets.ACTION)
@@ -66,7 +66,7 @@ test "the page and the sidebar switch agree about the theme" {
     let w = ui.Scene.new<rv.desktop.Msg>(1000.0, 640.0)
     let sh = ui.FakeShell {}
     let _ = w.step_with(app, mut sh, ui.OutlineText {}, rv.desktop.draw)
-    let side = ui.key("root").child("sidebar").child("theme").child(rv.widgets.ACTION)
+    let side = ui.key("window").child("root").child("sidebar").child("theme").child(rv.widgets.ACTION)
     assert w.a11y.speak(side).contains("checked")
     ui.dispatch_with(mut w, mut app, .Settings(.Theme(.Light)), rv.desktop.draw, on_harness)
     let _ = w.step_with(app, mut sh, ui.OutlineText {}, rv.desktop.draw)
@@ -116,7 +116,7 @@ fn thumb_slides(reduced: bool) -> bool {
     let _ = w.step_with(app, mut sh, ui.OutlineText {}, rv.desktop.draw)
     ui.dispatch_with(mut w, mut app, .ToggleTheme, rv.desktop.draw, on_harness)
     let _ = w.step_with(app, mut sh, ui.OutlineText {}, rv.desktop.draw)
-    let thumb = ui.key("root").child("sidebar").child("theme").child("overlay").child("track").child("rail").child("thumb")
+    let thumb = ui.key("window").child("root").child("sidebar").child("theme").child("overlay").child("track").child("rail").child("thumb")
     let at = w.motion.at(thumb, .X, w.now_ns + 40_000_000)
     at.x < -0.5 || at.x > 0.5
 }

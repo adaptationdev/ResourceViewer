@@ -177,7 +177,7 @@ fn shell_on(mut s: rv.desktop.State, move msg: rv.desktop.Msg, move cmds: ui.Cmd
     cmds
 }
 
-fn page_list() -> ui.Id { ui.key("root").child("content").child("gpu").child("page").child("body") }
+fn page_list() -> ui.Id { ui.key("window").child("root").child("content").child("gpu").child("page").child("body") }
 fn top(w: ui.Scene<rv.desktop.Msg>, i: u64) -> f32 { w.slab.shown.presented[w.slab.shown.find(page_list().child("gpu${i}").child("name")) ?? 999999].y }
 
 test "the keyboard reaches every GPU from the sidebar" {
