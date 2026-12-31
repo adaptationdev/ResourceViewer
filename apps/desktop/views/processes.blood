@@ -1,27 +1,827 @@
-/// Processes page stub: a fast table with sorting, search, details and terminate.
-/// F09 (docs/plan/features/F09-process-view.md) owns this view;
-/// F00 ships only the shape the shell connects to.
+/// Processes page: a virtual table with sorting and search, a details panel for the
+/// selected process, and terminate, the only destructive action in the app.
+///
+/// The main loop calls `sync` once per process reading. It caches the rows, sorted and
+/// filtered, so `draw` only builds the visible ones. A process is always named by its
+/// `ProcessId` (pid and start time), never by its row, so nothing here can move from one
+/// process to another when the list changes or the system reuses a pid.
 namespace rv.desktop.views.processes
 
+const ROW_H: f32 = 26.0
+const HEAD_H: f32 = 30.0
+const TOP_H: f32 = 34.0
+const CAPTION_H: f32 = 18.0
+const NOTICE_H: f32 = 44.0
+const STALE_H: f32 = 64.0
+const GAP: f32 = 10.0
+/// The shell's sidebar plus the padding of the page.
+const SHELL_W: f32 = 240.0
+const SHELL_H: f32 = 40.0
+const PANEL_W: f32 = 280.0
+const PANEL_H: f32 = 192.0
+/// From this page width the panel stands beside the table instead of below it.
+const WIDE: f32 = 880.0
+/// Rows built beyond each edge of the visible part.
+const OVERSCAN: u64 = 3
+/// Characters of a command line the panel shows. The rest is replaced by an ellipsis.
+pub const COMMAND_MAX: u64 = 140
+const NAME_MAX: u64 = 48
+/// Bytes of a search. Messages are `Copy`, so the text travels in a fixed array.
+pub const QUERY_MAX: u64 = 48
+const NOT_AVAILABLE: str = "n/a"
+
 @derive(Copy, Eq, Show)
-pub enum Msg { Poke }
+pub enum Column { Name, Pid, Cpu, Memory, Threads, User, State }
 
+const COLUMNS: [Column; 7] = [.Name, .Pid, .Cpu, .Memory, .Threads, .User, .State]
+
+@derive(Copy, Eq, Show)
+pub enum Step { Here, Up, Down, PageUp, PageDown, First, Last }
+
+/// Search text of at most `QUERY_MAX` bytes.
+@derive(Copy, Eq)
+pub struct Query { priv bytes: [u8; 48] = [0u8; 48], priv len: u8 = 0 }
+
+/// `body` is the height of the visible rows when the message was sent.
 @derive(Copy)
-pub struct State { pub pokes: u64 = 0 }
+pub enum Msg {
+    Search(Query)
+    SortBy(Column)
+    Pick { id: rv.core.ProcessId, body: f32 }
+    Move { step: Step, body: f32 }
+    Wheel { dy: f32, body: f32 }
+    AskTerminate
+    CancelTerminate
+    ConfirmTerminate
+    DismissNotice
+}
 
-pub fn draw(s: State, app: rv.desktop.Shared, _store: rv.sampler.Store, mut v: ui.View<Msg>) {
-    let t = rv.widgets.palette(rv.desktop.Shared.dark(app))
-    let title = v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_SEMIBOLD) })
-    let muted = v.style(ui.Style { color: .Some(t.muted) })
-    v.col("processes", ui.Box { gap: 8.0 }) { mut v =>
-        v.text("title", "Processes", title)
-        v.text("stub", "Stub view: F09 draws a virtualized, sortable, searchable table with terminate.", muted)
-        v.text("pokes", "routed messages: ${s.pokes}", ui.StyleId.none())
+/// One process of the latest reading. `cpu` is a share of one core.
+pub struct Row {
+    pub process: rv.core.Process
+    pub cpu: Option<f32> = .None
+    priv name_key: str = ""
+}
+
+/// A process the page refers to by identity. `gone` means that the latest reading does not
+/// list it; a failed reading never sets it.
+pub struct Target { pub id: rv.core.ProcessId, pub name: str, pub gone: bool = false }
+
+pub struct State {
+    pub rows: Vec<Row> = []
+    /// Indexes into `rows`, filtered and sorted.
+    pub order: Vec<u32> = []
+    pub synced: bool = false
+    /// How often `order` was computed. Drawing and scrolling must not change it.
+    pub arranged: u64 = 0
+    pub query: str = ""
+    pub column: Column = .Cpu
+    pub descending: bool = true
+    /// Distance scrolled, in points.
+    pub offset: f32 = 0.0
+    pub selected: Option<Target> = .None
+    /// The process named by the open dialog.
+    pub dialog: Option<Target> = .None
+    /// The process of the latest confirmed request, for the notice above the table.
+    pub request: Option<Target> = .None
+    /// Accepted earlier and still listed.
+    pub ending: Vec<rv.core.ProcessId> = []
+}
+
+pub fn Query.of(text: str) -> Query {
+    let end = std.text.floor_char_boundary(text, std.num.min<u64>(text.len(), QUERY_MAX))
+    let q = Query { len: end.to_u8() }
+    for i in 0..end { q.bytes[i] = text.byte(i) }
+    q
+}
+
+pub fn Query.text(q: Query) -> str { std.text.from_utf8_slice(q.bytes[0..q.len.to_u64()]) ?? "" }
+
+/// The first `max` characters, with an ellipsis when something was cut.
+priv fn short(text: str, max: u64) -> str {
+    let at: u64 = 0
+    let n: u64 = 0
+    while at < text.len() {
+        if n == max { return "${text[0..at]}…" }
+        at += std.text.decode_char(text, at).len
+        n += 1
+    }
+    text.clone()
+}
+
+priv fn display_name(name: str) -> str { if name == "" { "Unnamed process" } else { short(name, NAME_MAX) } }
+
+priv fn label_of(t: Target) -> str { "${display_name(t.name)} (PID ${t.id.pid})" }
+
+priv fn state_text(state: rv.core.ProcessState) -> Option<str> {
+    match state {
+        .Running => .Some("Running")
+        .Sleeping => .Some("Sleeping")
+        .Stopped => .Some("Stopped")
+        .Zombie => .Some("Zombie")
+        .Unknown => .None
     }
 }
 
-pub fn on(mut s: State, mut _app: rv.desktop.Shared, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
-    match move msg {
-        .Poke => s.pokes += 1,
+/// A share of one core as a percentage: of the whole machine when `cores` is known,
+/// otherwise of one core.
+priv fn cpu_percent(ratio: f32, cores: u64) -> f32 { ratio * 100.0 / std.num.max<u64>(cores, 1).to_f32() }
+
+priv fn cpu_unit(cores: u64) -> str {
+    match cores {
+        0 => "one core"
+        1 => "the whole machine (1 core)"
+        _ => "the whole machine (${cores} cores)"
+    }
+}
+
+priv fn ascending_of(column: Column) -> bool { column is .Name | .Pid | .User | .State }
+
+priv fn flip(o: std.Ordering, descending: bool) -> std.Ordering {
+    if !descending { return o }
+    match o { .Less => .Greater, .Equal => .Equal, .Greater => .Less }
+}
+
+priv fn cmp_f32(a: f32, b: f32) -> std.Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+/// Orders two optional values. An unknown one comes last in both directions.
+priv fn cmp_known<T>(a: Option<T>, b: Option<T>, descending: bool, cmp: (T, T) -> std.Ordering) -> std.Ordering {
+    match (a, b) {
+        (.Some(x), .Some(y)) => flip(cmp(x, y), descending)
+        (.Some(_), .None) => .Less
+        (.None, .Some(_)) => .Greater
+        (.None, .None) => .Equal
+    }
+}
+
+priv fn compare(a: Row, b: Row, column: Column, descending: bool) -> std.Ordering {
+    let first = match column {
+        .Name => {
+            // An empty name is unknown, not the first letter of the alphabet.
+            if (a.name_key == "") != (b.name_key == "") { return if a.name_key == "" { .Greater } else { .Less } }
+            flip(std.text.cmp(a.name_key, b.name_key), descending)
+        }
+        .Pid => flip(a.process.id.pid.cmp(b.process.id.pid), descending)
+        .Cpu => cmp_known(a.cpu, b.cpu, descending, { x, y => cmp_f32(x, y) })
+        .Memory => cmp_known(a.process.memory, b.process.memory, descending, { x, y => x.cmp(y) })
+        .Threads => cmp_known(a.process.threads, b.process.threads, descending, { x, y => x.cmp(y) })
+        .User => cmp_known(a.process.user, b.process.user, descending, { x, y => std.text.cmp(x, y) })
+        .State => cmp_known(state_text(a.process.state), state_text(b.process.state), descending, { x, y => std.text.cmp(x, y) })
+    }
+    if !(first is .Equal) { return first }
+    if a.process.id.pid != b.process.id.pid { return a.process.id.pid.cmp(b.process.id.pid) }
+    a.process.id.start_us.cmp(b.process.id.start_us)
+}
+
+/// `needle` is already in lower case.
+priv fn matches(row: Row, needle: str) -> bool {
+    if needle == "" || row.name_key.contains(needle) || "${row.process.id.pid}".contains(needle) { return true }
+    match row.process.command {
+        .Some(command) => std.text.lower(command).contains(needle)
+        .None => false
+    }
+}
+
+/// Filters and sorts the cached rows. Runs once per reading and once per change of the
+/// search or the sort order.
+priv fn arrange(mut s: State) {
+    let needle = std.text.lower(s.query.trim())
+    let order: Vec<u32> = Vec.with_capacity<u32>(s.rows.len())
+    for i in 0..s.rows.len() {
+        if matches(s.rows[i], needle) { order.push(i.to_u32()) }
+    }
+    let column = s.column
+    let descending = s.descending
+    let rows = s.rows.view_of()
+    order.sort_by { a, b => compare(rows[a.to_u64()], rows[b.to_u64()], column, descending) }
+    s.order = move order
+    s.arranged += 1
+}
+
+priv fn find_row(rows: [Row], id: rv.core.ProcessId) -> Option<u64> {
+    for i in 0..rows.len() {
+        if rows[i].process.id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn mark_gone(mut target: Option<Target>, rows: [Row]) {
+    if target is .Some(t) {
+        let gone = find_row(rows, t.id) is .None
+        target = .Some(Target { id: t.id, name: t.name.clone(), gone })
+    }
+}
+
+/// Replaces the cached rows with the store's latest process reading. Call it after
+/// `Store.apply` with a `.Processes` update. Without a current reading nothing changes: a
+/// failed read is no proof that a process ended, and neither is an empty list, because this
+/// process itself is always running.
+pub fn sync(mut s: State, store: rv.sampler.Store) {
+    match rv.sampler.Store.processes(store) {
+        .Ready { value } => {
+            let rows = Vec.with_capacity<Row>(value.processes.len())
+            for p in value.processes {
+                let cpu: Option<f32> = match rv.sampler.Store.process_cpu_history(store, p.id) {
+                    .Some(h) => rv.sampler.History.last(h)
+                    .None => .None
+                }
+                rows.push(Row { process: p.clone(), cpu, name_key: std.text.lower(p.name) })
+            }
+            s.rows = move rows
+            s.synced = true
+            arrange(mut s)
+            if s.rows.len() == 0 { return }
+            mark_gone(mut s.selected, s.rows)
+            mark_gone(mut s.dialog, s.rows)
+            mark_gone(mut s.request, s.rows)
+            let still = [id for id in s.ending if find_row(s.rows, id) is .Some(_)]
+            s.ending = move still
+        }
+        _ => {}
+    }
+}
+
+/// Runs terminate requests one at a time, away from the UI thread, until `asks` is closed.
+pub fn terminate_lane(
+    asks: std.sync.Channel<rv.core.ProcessId>,
+    answers: std.sync.Channel<rv.desktop.Terminated>,
+) needs { rv.core.ProcessControl } {
+    while true {
+        let id = try { asks.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        let error: Option<rv.core.CollectError> = try { rv.core.ProcessControl.terminate(id)?; .None } catch { e => .Some(e) }
+        let _ = answers.try_send(rv.desktop.Terminated { id, error })
+    }
+}
+
+/// Sizes of one frame. The visible rows have a fixed height taken from the window, so the
+/// scroll limit and the number of rows to build are known before layout.
+@derive(Copy)
+struct Frame { wide: bool, table_w: f32, body: f32 }
+
+priv fn frame_of(vp: ui.Size, stale: bool, notice: bool, panel: bool) -> Frame {
+    let w = std.num.max<f32>(vp.w - SHELL_W, 320.0)
+    let wide = w >= WIDE
+    let table_w = if wide && panel { w - PANEL_W - GAP } else { w }
+    let body = vp.h - SHELL_H - TOP_H - GAP - HEAD_H - GAP - CAPTION_H
+    if stale { body -= STALE_H + GAP }
+    if notice { body -= NOTICE_H + GAP }
+    if panel && !wide { body -= PANEL_H + GAP }
+    Frame { wide, table_w, body: std.num.max<f32>(body, ROW_H * 2.0) }
+}
+
+priv fn clamp_offset(offset: f32, count: u64, body: f32) -> f32 {
+    let most = std.num.max<f32>(count.to_f32() * ROW_H - body, 0.0)
+    if !(offset > 0.0) { 0.0 } else { std.num.min<f32>(offset, most) }
+}
+
+priv fn list_at(offset: f32, count: u64, body: f32) -> ui.ListAt {
+    if count == 0 { return ui.ListAt.none() }
+    let anchor = std.num.min<u64>((offset / ROW_H).to_u64(), count - 1)
+    let first = if anchor > OVERSCAN { anchor - OVERSCAN } else { 0 }
+    let end = std.num.min<u64>(anchor + (body / ROW_H).to_u64() + 2 + OVERSCAN, count)
+    ui.ListAt { first, end, anchor, top: anchor.to_f32() * ROW_H - offset, sticky: .None, count }
+}
+
+priv fn work_id() -> ui.Id { page_id().child("main").child("work") }
+priv fn page_id() -> ui.Id { ui.key("root").child("content").child("processes").child("page") }
+/// The keyboard focus target of the table, the terminate button, and the dialog's buttons.
+priv fn list_id() -> ui.Id { work_id().child("table").child("body").child("keys") }
+priv fn terminate_id() -> ui.Id { work_id().child("panel").child("title").child("terminate") }
+priv fn dialog_buttons() -> ui.Id {
+    page_id().child("dialog").child("center").child("middle").child("panel").child("buttons")
+}
+priv fn cancel_id() -> ui.Id { dialog_buttons().child("cancel") }
+priv fn confirm_id() -> ui.Id { dialog_buttons().child("confirm") }
+
+priv fn text_style<M>(mut v: ui.View<M>, size: f32, face: u8, ink: ui.Color, align: ui.TextAlign = .Left) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.aligned(size, face, align), color: .Some(ink) })
+}
+
+/// A push button in the app's colours. Red stays reserved for danger levels, so the
+/// destructive button is told apart by its words and by not being the filled one.
+priv fn push_button(mut v: ui.View<Msg>, key: str, label: str, filled: bool, enabled: bool, move msg: Msg, p: rv.widgets.Palette) {
+    let st = ui.Style {
+        font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center)
+        bg: .Some(if filled { p.accent } else { p.surface })
+        hover_bg: .Some(if filled { p.accent } else { ui.Color.over_srgb(p.surface, p.text, 0.08) })
+        color: .Some(if filled { p.on_accent } else { p.text })
+        border_w: 2.0
+        border: .Some(if filled { p.accent } else { p.subtle })
+        pressed_border: .Some(if filled { p.text } else { p.accent })
+        radius: 7.0
+        opacity: if enabled { 1.0 } else { 0.5 }
+        pad: ui.Insets.xy(12.0, 6.0)
+    }
+    let style = v.style(st)
+    if enabled {
+        v.button_box(key, label, .Hug, .Fixed(32.0), style, move msg)
+    } else {
+        v.row(key, ui.Box { w: .Hug, h: .Fixed(32.0), align: .Center, style }) { mut v =>
+            v.describe_label(label)
+            v.describe(ui.DISABLED, "")
+            v.text("label", label, v.style(ui.Style { font: st.font, color: .Some(p.text) }))
+            v.decorative()
+        }
+    }
+}
+
+priv fn header_text(column: Column) -> str {
+    match column {
+        .Name => "Name"
+        .Pid => "PID"
+        .Cpu => "CPU"
+        .Memory => "Memory"
+        .Threads => "Threads"
+        .User => "User"
+        .State => "State"
+    }
+}
+
+priv fn numeric(column: Column) -> bool { column is .Pid | .Cpu | .Memory | .Threads }
+
+priv fn column_w(column: Column, table_w: f32) -> f32 {
+    let spare = std.num.max<f32>(table_w - 560.0, 0.0)
+    match column {
+        .Name => std.num.max<f32>(table_w - 420.0 - spare * 0.35, 60.0)
+        .Pid => 58.0
+        .Cpu => 62.0
+        .Memory => 80.0
+        .Threads => 66.0
+        .User => 82.0 + spare * 0.35
+        .State => 72.0
+    }
+}
+
+/// `None` when the system did not give the value.
+priv fn cell_text(row: Row, column: Column, cores: u64, ending: bool) -> Option<str> {
+    match column {
+        .Name => .Some(display_name(row.process.name))
+        .Pid => .Some("${row.process.id.pid}")
+        .Cpu => match row.cpu {
+            .Some(ratio) => .Some("${rv.widgets.format_sample(cpu_percent(ratio, cores))}%")
+            .None => .None
+        }
+        .Memory => match row.process.memory { .Some(m) => .Some(rv.widgets.format_bytes(m)), .None => .None }
+        .Threads => match row.process.threads { .Some(n) => .Some("$n"), .None => .None }
+        .User => row.process.user.clone()
+        .State => if ending { .Some("Ending") } else { state_text(row.process.state) }
+    }
+}
+
+/// What a screen reader says for one row.
+priv fn row_label(row: Row, cores: u64, ending: bool) -> str {
+    let out = display_name(row.process.name)
+    for column in COLUMNS {
+        if column is .Name { continue }
+        let value = cell_text(row, column, cores, ending) ?? "not available"
+        out.push(", ${header_text(column)} ${value}")
+    }
+    out
+}
+
+/// Whether a request for `id` was sent or accepted and no reading has confirmed its end.
+priv fn is_ending(s: State, app: rv.desktop.Shared, id: rv.core.ProcessId) -> bool {
+    let current = match app.terminate {
+        .Idle => false
+        .Asked(asked) => asked == id
+        .Running(asked) => asked == id
+        .Done(answer) => answer.id == id && answer.error is .None
+    }
+    current || s.ending.contains(id)
+}
+
+priv fn busy(app: rv.desktop.Shared) -> bool { app.terminate is .Asked(_) | .Running(_) }
+
+/// The outcome of the latest request, in words.
+priv fn notice_text(request: Target, terminate: rv.desktop.Terminate) -> Option<str> {
+    let who = label_of(request)
+    match terminate {
+        .Idle => .None
+        .Asked(_) | .Running(_) => .Some("Asking the system to terminate ${who}…")
+        .Done(answer) => .Some(match answer.error {
+            .None => if request.gone { "${who} has ended." }
+                else { "The system accepted the request to terminate ${who}. Waiting for a reading to confirm it." }
+            .Some(.Denied) => "Denied: ${who} was not terminated. It is protected, or it belongs to another user."
+            .Some(.Gone) => "${who} had already ended. Nothing was terminated."
+            .Some(.Unsupported) => "${who} was not terminated. This system does not support it."
+            .Some(.Malformed) => "${who} was not terminated. The system's answer could not be read."
+            .Some(.Os { code }) => "${who} was not terminated. The system call failed with code ${code}."
+        })
+    }
+}
+
+priv fn draw_header(s: State, table_w: f32, mut v: ui.View<Msg>, p: rv.widgets.Palette) {
+    v.row("head", ui.Box { h: .Fixed(HEAD_H), pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        for column in COLUMNS {
+            let name = header_text(column)
+            let on = column == s.column
+            let arrow = if !on { "" } else if s.descending { " ↓" } else { " ↑" }
+            let st = v.style(ui.Style {
+                font: ui.Font.aligned(12.0, if on { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, if numeric(column) { .Right } else { .Left })
+                bg: .Some(ui.Color.clear())
+                hover_bg: .Some(p.text.with_alpha(0.08))
+                color: .Some(if on { p.accent } else { p.muted })
+                border_w: 2.0
+                border: .Some(ui.Color.clear())
+                pressed_border: .Some(p.accent)
+                radius: 5.0
+                pad: ui.Insets.xy(5.0, 4.0)
+            })
+            v.button_box(name, "${name}${arrow}", .Fixed(column_w(column, table_w)), .Fill, st, .SortBy(column))
+            let order = if s.descending { "descending" } else { "ascending" }
+            v.describe_label(if on { "${name}, sorted ${order}" } else { "Sort by ${name}" })
+        }
+    }
+}
+
+priv fn draw_rows(s: State, app: rv.desktop.Shared, cores: u64, at: ui.ListAt, f: Frame, mut v: ui.View<Msg>, p: rv.widgets.Palette) {
+    let left = text_style(mut v, 12.5, ui.FACE_REGULAR, p.text)
+    let right = text_style(mut v, 12.5, ui.FACE_TABULAR_MONO, p.text, .Right)
+    let none_left = text_style(mut v, 12.5, ui.FACE_REGULAR, p.muted)
+    let none_right = text_style(mut v, 12.5, ui.FACE_REGULAR, p.muted, .Right)
+    let plain = v.style(ui.Style {})
+    let chosen = v.style(ui.Style { bg: .Some(p.accent.with_alpha(0.22)), radius: 5.0 })
+    let picked: Option<rv.core.ProcessId> = match s.selected { .Some(t) => .Some(t.id), .None => .None }
+    v.list("rows", ui.Box { h: .Fill }, at) { mut v =>
+        for i in at.first..at.end {
+            let row = s.rows[s.order[i].to_u64()]
+            let id = row.process.id
+            let ending = is_ending(s, app, id)
+            let on = picked == .Some(id)
+            v.row("${id.pid}-${id.start_us}", ui.Box { h: .Fixed(ROW_H), align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: if on { chosen } else { plain } }) { mut v =>
+                v.describe_label(row_label(row, cores, ending))
+                v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+                for column in COLUMNS {
+                    let text = cell_text(row, column, cores, ending)
+                    let style = match (text is .Some(_), numeric(column)) {
+                        (true, true) => right
+                        (true, false) => left
+                        (false, true) => none_right
+                        (false, false) => none_left
+                    }
+                    v.row(header_text(column), ui.Box { w: .Fixed(column_w(column, f.table_w)), pad: ui.Insets.xy(5.0, 0.0) }) { mut v =>
+                        v.decorative()
+                        v.text_box("text", text ?? NOT_AVAILABLE, .Fill, .Fixed(18.0), style)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The visible rows below one invisible button. The button is the only Tab stop of the
+/// table: it keeps the focus while rows come and go, and the arrow keys move the selection.
+priv fn draw_table(s: State, app: rv.desktop.Shared, cores: u64, f: Frame, mut v: ui.View<Msg>, p: rv.widgets.Palette) {
+    let count = s.order.len()
+    let offset = clamp_offset(s.offset, count, f.body)
+    let at = list_at(offset, count, f.body)
+    let body = f.body
+    let back = v.style(ui.Style { bg: .Some(p.surface), radius: 8.0 })
+    v.col("table", ui.Box { w: .Fixed(f.table_w), style: back }) { mut v =>
+        draw_header(s, f.table_w, mut v, p)
+        let clip = v.style(ui.Style { clip_children: true })
+        v.stack("body", ui.Box { h: .Fixed(body), style: clip }) { mut v =>
+            if count == 0 {
+                let note = text_style(mut v, 13.0, ui.FACE_REGULAR, p.muted)
+                v.col("none", ui.Box { pad: ui.Insets.all(14.0) }) { mut v =>
+                    v.text("text", if s.rows.len() == 0 { "The reading lists no processes." } else { "No process matches this search." }, note)
+                }
+            } else {
+                draw_rows(s, app, cores, at, f, mut v, p)
+            }
+            let keys = v.style(ui.Style {
+                bg: .Some(ui.Color.clear())
+                hover_bg: .Some(ui.Color.clear())
+                pressed_bg: .Some(ui.Color.clear())
+                border_w: 2.0
+                border: .Some(ui.Color.clear())
+                pressed_border: .Some(p.accent)
+                radius: 8.0
+            })
+            v.button_box("keys", "", .Fill, .Fill, keys, .Move { step: .Here, body })
+            v.describe_label("Process table, ${count} rows. Arrow keys move the selection")
+            let chosen = match s.selected {
+                .Some(t) => if t.gone { "${label_of(t)} has ended" } else { match find_row(s.rows, t.id) {
+                    .Some(i) => "Selected: ${row_label(s.rows[i], cores, is_ending(s, app, t.id))}"
+                    .None => "No process selected"
+                } }
+                .None => "No process selected"
+            }
+            v.describe(0u8, chosen)
+            v.on_key(.Up, ui.Mods {}, .Move { step: .Up, body })
+            v.on_key(.Down, ui.Mods {}, .Move { step: .Down, body })
+            v.on_key(.PageUp, ui.Mods {}, .Move { step: .PageUp, body })
+            v.on_key(.PageDown, ui.Mods {}, .Move { step: .PageDown, body })
+            v.on_key(.Home, ui.Mods {}, .Move { step: .First, body })
+            v.on_key(.End, ui.Mods {}, .Move { step: .Last, body })
+            v.on_input_masked(ui.InputMask.of(.Down).with(.Wheel)) { move e =>
+                match e.kind {
+                    .Wheel { dy, .. } => .Send(.Wheel { dy, body })
+                    .Down { button: .Left, .. } => {
+                        let i = ((e.y + offset) / ROW_H).to_u64()
+                        if e.y >= 0.0 && i < s.order.len() {
+                            .Send(.Pick { id: s.rows[s.order[i].to_u64()].process.id, body })
+                        } else { .Take }
+                    }
+                    _ => .Pass
+                }
+            }
+        }
+    }
+}
+
+/// The parent's name, when the process with that pid can really be the parent: a process
+/// that started later only reuses the pid.
+priv fn parent_text(rows: [Row], child: rv.core.Process) -> str {
+    for row in rows {
+        let id = row.process.id
+        if id.pid == child.parent && id != child.id && id.start_us <= child.id.start_us {
+            return "${display_name(row.process.name)} (PID ${id.pid})"
+        }
+    }
+    if child.parent == 0 { "None" } else { "PID ${child.parent}, no longer running" }
+}
+
+priv fn start_text(start_us: i64) -> str {
+    if start_us <= 0 || start_us > std.i64.MAX / 1000 { return "Not available" }
+    let secs = start_us / 1_000_000
+    let text = std.time.format_rfc3339(std.time.Timestamp { ns: secs * 1_000_000_000 })
+    text.replace("T", " ").replace("Z", " UTC")
+}
+
+priv fn cpu_text(cpu: Option<f32>, cores: u64) -> str {
+    let .Some(ratio) = cpu else { return "Not available" }
+    let one = "${rv.widgets.format_sample(ratio * 100.0)}% of one core"
+    if cores == 0 { return one }
+    "${rv.widgets.format_sample(cpu_percent(ratio, cores))}% of the machine, ${one}"
+}
+
+/// The newest readings of the page's chart range as percentages. A gap stays `None`.
+priv fn spark_data(store: rv.sampler.Store, id: rv.core.ProcessId, cores: u64, minutes: u64) -> Vec<Option<f32>> {
+    let .Some(h) = rv.sampler.Store.process_cpu_history(store, id) else { return [] }
+    let all = rv.sampler.History.downsample(h, rv.sampler.History.len(h))
+    let config = rv.sampler.Config {}
+    let want = minutes * 60_000 / config.medium_ms
+    let from = if all.len() > want { all.len() - want } else { 0 }
+    let out: Vec<Option<f32>> = []
+    for i in from..all.len() {
+        let point: Option<f32> = match all[i] { .Some(ratio) => .Some(cpu_percent(ratio, cores)), .None => .None }
+        out.push(point)
+    }
+    out
+}
+
+priv fn fact(mut v: ui.View<Msg>, key: str, name: str, value: str, p: rv.widgets.Palette) {
+    let muted = text_style(mut v, 12.0, ui.FACE_REGULAR, p.muted)
+    let ink = text_style(mut v, 12.0, ui.FACE_REGULAR, p.text)
+    v.row(key, ui.Box { gap: 8.0 }) { mut v =>
+        v.text_box("name", name, .Fixed(64.0), .Hug, muted)
+        v.text_box("value", value, .Fill, .Hug, ink)
+    }
+}
+
+priv fn draw_panel(s: State, target: Target, app: rv.desktop.Shared, store: rv.sampler.Store, cores: u64, f: Frame, mut v: ui.View<Msg>, p: rv.widgets.Palette) {
+    let dark = rv.desktop.Shared.dark(app)
+    let back = v.style(ui.Style { bg: .Some(p.surface), radius: 8.0, clip_children: true })
+    let title = text_style(mut v, 14.0, ui.FACE_SEMIBOLD, p.text)
+    let muted = text_style(mut v, 12.0, ui.FACE_REGULAR, p.muted)
+    let size = if f.wide {
+        ui.Box { w: .Fixed(PANEL_W), h: .Fixed(f.body + HEAD_H), gap: 10.0, pad: ui.Insets.all(12.0), style: back }
+    } else {
+        ui.Box { h: .Fixed(PANEL_H), gap: 8.0, pad: ui.Insets.all(12.0), style: back }
+    }
+    v.col("panel", size) { mut v =>
+        if target.gone {
+            v.text("ended", "${label_of(target)} has ended.", title)
+            v.describe_live_polite()
+            v.text("hint", "Select another process to see its details.", muted)
+            return
+        }
+        let .Some(i) = find_row(s.rows, target.id) else { return }
+        let row = s.rows[i]
+        v.row("title", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            v.text_box("name", label_of(target), .Fill, .Fixed(20.0), title)
+            push_button(mut v, "terminate", "Terminate…", false, !busy(app), .AskTerminate, p)
+        }
+        let command = match row.process.command { .Some(c) => short(c, COMMAND_MAX), .None => "Not available" }
+        let data = spark_data(store, target.id, cores, app.chart_minutes)
+        if f.wide {
+            // The narrow title may not have room for the PID.
+            fact(mut v, "pid", "PID", "${target.id.pid}", p)
+            draw_facts(s, row, cores, mut v, p)
+            fact(mut v, "command", "Command", command, p)
+            draw_spark(data, cores, app.chart_minutes, PANEL_W - 24.0 - 80.0, 64.0, dark, mut v, muted)
+        } else {
+            v.row("columns", ui.Box { gap: 16.0 }) { mut v =>
+                draw_facts(s, row, cores, mut v, p)
+                draw_spark(data, cores, app.chart_minutes, 120.0, 40.0, dark, mut v, muted)
+            }
+            fact(mut v, "command", "Command", command, p)
+        }
+    }
+}
+
+priv fn draw_facts(s: State, row: Row, cores: u64, mut v: ui.View<Msg>, p: rv.widgets.Palette) {
+    v.col("facts", ui.Box { gap: 5.0 }) { mut v =>
+        fact(mut v, "cpu", "CPU", cpu_text(row.cpu, cores), p)
+        fact(mut v, "parent", "Parent", parent_text(s.rows, row.process), p)
+        fact(mut v, "started", "Started", start_text(row.process.id.start_us), p)
+    }
+}
+
+priv fn draw_spark(data: [Option<f32>], cores: u64, minutes: u64, w: f32, h: f32, dark: bool, mut v: ui.View<Msg>, muted: ui.StyleId) {
+    v.col("history", ui.Box { w: .Fixed(w + 80.0), gap: 4.0 }) { mut v =>
+        v.text("caption", if cores == 0 { "CPU, % of one core" } else { "CPU, % of the machine" }, muted)
+        let _ = rv.widgets.spark_with(mut v, "spark", data, dark, w, h)
+        v.text("range", "Last ${minutes} min at most", muted)
+    }
+}
+
+priv fn draw_dialog(target: Target, enabled: bool, dark: bool, mut v: ui.View<Msg>, p: rv.widgets.Palette) {
+    let ink = text_style(mut v, 13.0, ui.FACE_REGULAR, p.text)
+    let who = label_of(target)
+    let title = if target.gone { "This process has ended" } else { "Terminate this process?" }
+    ui.kit.dialog(mut v, "dialog", true, title, if dark { .Dark } else { .Light }, .CancelTerminate) { mut v =>
+        if target.gone {
+            v.text_box("who", "${who} has already ended. There is nothing to terminate.", .Fill, .Hug, ink)
+        } else {
+            let strong = text_style(mut v, 13.0, ui.FACE_SEMIBOLD, p.text)
+            v.text_box("who", who, .Fill, .Hug, strong)
+            v.text_box("lost", "Its unsaved work will be lost.", .Fill, .Hug, ink)
+            v.text_box("system", "Ending a system process can make the computer unstable or restart it.", .Fill, .Hug, ink)
+        }
+        v.row("buttons", ui.Box { gap: 10.0, justify: .End }) { mut v =>
+            push_button(mut v, "cancel", if target.gone { "Close" } else { "Cancel" }, true, true, .CancelTerminate, p)
+            if !target.gone { push_button(mut v, "confirm", "Terminate", false, enabled, .ConfirmTerminate, p) }
+        }
+    }
+}
+
+priv fn draw_work(s: State, app: rv.desktop.Shared, store: rv.sampler.Store, cores: u64, f: Frame, mut v: ui.View<Msg>, p: rv.widgets.Palette) {
+    draw_table(s, app, cores, f, mut v, p)
+    if s.selected is .Some(t) { draw_panel(s, t, app, store, cores, f, mut v, p) }
+}
+
+priv fn draw_top(s: State, listed: bool, mut v: ui.View<Msg>, p: rv.widgets.Palette) {
+    v.row("top", ui.Box { h: .Fixed(TOP_H), gap: 12.0, align: .Center }) { mut v =>
+        v.text("title", "Processes", text_style(mut v, 17.0, ui.FACE_SEMIBOLD, p.text))
+        v.describe_heading()
+        if !listed { return }
+        let count = if s.order.len() == s.rows.len() { "${s.rows.len()}" } else { "${s.order.len()} of ${s.rows.len()}" }
+        v.text("count", count, text_style(mut v, 12.0, ui.FACE_TABULAR_MONO, p.muted))
+        v.space()
+        let field = v.style(ui.Style {
+            font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+            bg: .Some(p.surface)
+            color: .Some(p.text)
+            caret_ink: .Some(p.accent)
+            border_w: 2.0
+            border: .Some(p.subtle)
+            pressed_border: .Some(p.accent)
+            radius: 7.0
+            pad: ui.Insets.xy(10.0, 6.0)
+        })
+        v.field("search", "Search name, command or PID", s.query, ui.FieldSpec { w: .Fixed(260.0), style: field }, { move text => .Search(Query.of(text)) })
+    }
+}
+
+priv fn draw_notice(text: str, done: bool, mut v: ui.View<Msg>, p: rv.widgets.Palette) {
+    let st = v.style(ui.Style { bg: .Some(p.surface), border_w: 1.0, border: .Some(p.subtle), radius: 8.0 })
+    let ink = text_style(mut v, 12.0, ui.FACE_REGULAR, p.text)
+    v.row("notice", ui.Box { h: .Fixed(NOTICE_H), gap: 10.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: st }) { mut v =>
+        v.text_box("text", text, .Fill, .Hug, ink)
+        v.describe_live_polite()
+        if done { push_button(mut v, "dismiss", "Dismiss", false, true, .DismissNotice, p) }
+    }
+}
+
+pub fn draw(s: State, app: rv.desktop.Shared, store: rv.sampler.Store, mut v: ui.View<Msg>) {
+    let dark = rv.desktop.Shared.dark(app)
+    let p = rv.widgets.palette(dark)
+    let phase = rv.sampler.Store.phase(store, .Processes)
+    // Cached rows are shown only while the store still has that reading.
+    let listed = s.synced && phase is .Ready | .Stale
+    let stale = phase is .Stale
+    let notice: Option<str> = match s.request { .Some(t) => notice_text(t, app.terminate), .None => .None }
+    let cores = rv.sampler.Store.core_count(store)
+    let f = frame_of(v.vp(), stale, notice is .Some(_), s.selected is .Some(_))
+    // The dialog lies over the whole page, so both share one stack.
+    v.stack("page", ui.Box { h: .Fill }) { mut v =>
+        v.col("main", ui.Box { h: .Fill, gap: GAP }) { mut v =>
+            draw_top(s, listed, mut v, p)
+            if notice is .Some(text) { draw_notice(text, app.terminate is .Done(_), mut v, p) }
+            if !listed {
+                let why = rv.sampler.Store.last_error(store, .Processes)
+                rv.widgets.metric_state(mut v, "state", match why {
+                    .Some(reason) => .Unavailable { reason }
+                    .None => .Loading
+                }, dark)
+                return
+            }
+            if stale {
+                v.col("stale", ui.Box { h: .Fixed(STALE_H) }) { mut v => rv.widgets.metric_state(mut v, "state", .Stale, dark) }
+            }
+            // The same key either way, so ids and focus survive a resize.
+            if f.wide {
+                v.row("work", ui.Box { gap: GAP }) { mut v => draw_work(s, app, store, cores, f, mut v, p) }
+            } else {
+                v.col("work", ui.Box { gap: GAP }) { mut v => draw_work(s, app, store, cores, f, mut v, p) }
+            }
+            v.text_box("caption", "CPU is a share of ${cpu_unit(cores)}.", .Fill, .Fixed(CAPTION_H), text_style(mut v, 12.0, ui.FACE_REGULAR, p.muted))
+        }
+        if s.dialog is .Some(t) { draw_dialog(t, !busy(app), dark, mut v, p) }
+    }
+}
+
+priv fn select(mut s: State, at: u64, body: f32) {
+    if at >= s.order.len() { return }
+    let process = s.rows[s.order[at].to_u64()].process
+    s.selected = .Some(Target { id: process.id, name: process.name.clone() })
+    let top = at.to_f32() * ROW_H
+    let offset = clamp_offset(s.offset, s.order.len(), body)
+    s.offset = if top < offset { top } else if top + ROW_H > offset + body { top + ROW_H - body } else { offset }
+}
+
+priv fn move_selection(mut s: State, step: Step, body: f32) {
+    let count = s.order.len()
+    if count == 0 { return }
+    let last = count - 1
+    let page = std.num.max<u64>((body / ROW_H).to_u64(), 2) - 1
+    let here: Option<u64> = match s.selected {
+        .Some(t) => s.order.find_index({ i => s.rows[i.to_u64()].process.id == t.id })
+        .None => .None
+    }
+    let to = match (here, step) {
+        (_, .First) => 0
+        (_, .Last) => last
+        (.None, _) => 0
+        (.Some(at), .Here) => at
+        (.Some(at), .Up) => if at > 0 { at - 1 } else { 0 }
+        (.Some(at), .Down) => std.num.min<u64>(at + 1, last)
+        (.Some(at), .PageUp) => if at > page { at - page } else { 0 }
+        (.Some(at), .PageDown) => std.num.min<u64>(at + page, last)
+    }
+    select(mut s, to, body)
+}
+
+/// Keeps an accepted request marked in the table after its notice is replaced or dismissed.
+priv fn retire_request(mut s: State, app: rv.desktop.Shared) {
+    if app.terminate is .Done(answer) && answer.error is .None && find_row(s.rows, answer.id) is .Some(_) {
+        s.ending.push(answer.id)
+    }
+}
+
+pub fn on(mut s: State, mut app: rv.desktop.Shared, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match msg {
+        .Search(q) => {
+            s.query = q.text()
+            s.offset = 0.0
+            arrange(mut s)
+        }
+        .SortBy(column) => {
+            s.descending = if s.column == column { !s.descending } else { !ascending_of(column) }
+            s.column = column
+            s.offset = 0.0
+            arrange(mut s)
+        }
+        .Pick { id, body } => {
+            let at = s.order.find_index({ i => s.rows[i.to_u64()].process.id == id })
+            if at is .Some(i) { select(mut s, i, body) }
+            cmds.focus(list_id())
+        }
+        .Move { step, body } => move_selection(mut s, step, body)
+        .Wheel { dy, body } => {
+            let count = s.order.len()
+            s.offset = clamp_offset(clamp_offset(s.offset, count, body) + dy, count, body)
+        }
+        .AskTerminate => {
+            if busy(app) || s.dialog is .Some(_) { return }
+            if s.selected is .Some(t) && !t.gone {
+                s.dialog = .Some(Target { id: t.id, name: t.name.clone() })
+                cmds.focus(cancel_id())
+            }
+        }
+        .CancelTerminate => {
+            s.dialog = .None
+            cmds.focus(list_id())
+        }
+        .ConfirmTerminate => {
+            let target = std.mem.replace(mut s.dialog, .None)
+            cmds.focus(list_id())
+            if move target is .Some(t) && !t.gone && !busy(app) {
+                retire_request(mut s, app)
+                app.terminate = .Asked(t.id)
+                s.request = .Some(move t)
+            }
+        }
+        .DismissNotice => {
+            if busy(app) { return }
+            retire_request(mut s, app)
+            app.terminate = .Idle
+            s.request = .None
+            cmds.focus(list_id())
+        }
     }
 }

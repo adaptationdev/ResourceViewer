@@ -1,0 +1,563 @@
+/// Every process here is made up. The tests drive the page through the real shell, with a
+/// store fed by hand and, for terminate, a fake `ProcessControl`.
+namespace rv.desktop.views.processes
+
+const SECOND: u64 = 1_000_000_000
+
+fn pid_of(pid: u32) -> rv.core.ProcessId { rv.core.ProcessId { pid, start_us: 1_700_000_000_000_000 + pid.to_i64() } }
+
+fn made_up(pid: u32, name: str) -> rv.core.Process {
+    rv.core.Process {
+        id: pid_of(pid)
+        parent: 1
+        name: name.clone()
+        command: .Some("/opt/made-up/${name} --fixture")
+        user: .Some("tester")
+        state: .Sleeping
+        threads: .Some(pid % 7 + 1)
+        cpu_ns: .Some(0)
+        memory: .Some(pid.to_u64() * 1_048_576)
+    }
+}
+
+fn many(n: u32) -> Vec<rv.core.Process> { [made_up(i + 10, "proc-${i}") for i in 0..n] }
+
+/// Applies one reading taken at second `at`, as the main loop does.
+fn feed(mut a: rv.desktop.State, at: u64, processes: Vec<rv.core.Process>) {
+    let reading = rv.core.ProcessReading { taken_ns: at * SECOND, processes: processes.clone() }
+    rv.sampler.Store.apply(mut a.store, .Processes(reading), at * SECOND)
+    sync(mut a.processes, a.store)
+}
+
+fn app_with(processes: Vec<rv.core.Process>) -> rv.desktop.State {
+    let a = rv.desktop.State.new()
+    a.shared.page = .Processes
+    feed(mut a, 10, processes)
+    a
+}
+
+fn step_on(mut s: rv.desktop.State, move msg: rv.desktop.Msg, move cmds: ui.Cmds<rv.desktop.Msg>) -> ui.Cmds<rv.desktop.Msg> {
+    rv.desktop.on(mut s, move msg, mut cmds)
+    cmds
+}
+
+fn show(mut w: ui.Scene<rv.desktop.Msg>, a: rv.desktop.State) {
+    let sh = ui.FakeShell {}
+    w.invalidate()
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, rv.desktop.draw)
+}
+
+fn open_at(a: rv.desktop.State, width: f32, height: f32) -> ui.Scene<rv.desktop.Msg> {
+    let w = ui.Scene.new<rv.desktop.Msg>(width, height)
+    w.prefer(.Instant)
+    show(mut w, a)
+    w
+}
+
+fn press(mut w: ui.Scene<rv.desktop.Msg>, mut a: rv.desktop.State, key: ui.KeyIn) {
+    w.input_with(mut a, .Key { key }, rv.desktop.draw, step_on)
+    show(mut w, a)
+}
+
+fn send(mut w: ui.Scene<rv.desktop.Msg>, mut a: rv.desktop.State, msg: Msg) {
+    ui.dispatch_with(mut w, mut a, .Processes(msg), rv.desktop.draw, step_on)
+    show(mut w, a)
+}
+
+fn click(mut w: ui.Scene<rv.desktop.Msg>, mut a: rv.desktop.State, x: f32, y: f32) {
+    w.input_with(mut a, .Down { x, y }, rv.desktop.draw, step_on)
+    w.input_with(mut a, .Up { x, y }, rv.desktop.draw, step_on)
+    show(mut w, a)
+}
+
+fn rect(w: ui.Scene<rv.desktop.Msg>, id: ui.Id) -> ui.Rect { w.rect_of(id) ?? ui.Rect.zero() }
+
+fn rows_id() -> ui.Id { work_id().child("table").child("body").child("rows") }
+fn row_id(id: rv.core.ProcessId) -> ui.Id { rows_id().child("${id.pid}-${id.start_us}") }
+fn panel_id() -> ui.Id { work_id().child("panel") }
+fn notice_id() -> ui.Id { page_id().child("main").child("notice").child("text") }
+fn dialog_id() -> ui.Id { page_id().child("dialog").child("center").child("middle").child("panel") }
+
+fn built_rows(w: ui.Scene<rv.desktop.Msg>, a: rv.desktop.State) -> u64 {
+    let n: u64 = 0
+    for row in a.processes.rows { if w.rect_of(row_id(row.process.id)) is .Some(_) { n += 1 } }
+    n
+}
+
+fn shown_pids(a: rv.desktop.State) -> Vec<u32> { [a.processes.rows[i.to_u64()].process.id.pid for i in a.processes.order] }
+
+fn choose(mut w: ui.Scene<rv.desktop.Msg>, mut a: rv.desktop.State, pid: u32) { send(mut w, mut a, .Pick { id: pid_of(pid), body: 200.0 }) }
+
+test "2000 processes build only the visible rows, and every row can be reached" {
+    let a = app_with(many(2000))
+    let w = open_at(a, 800.0, 560.0)
+    let height = rect(w, rows_id()).h
+    assert height > 0.0
+    let built = built_rows(w, a)
+    assert built.to_f32() * ROW_H >= height
+    assert built <= (height / ROW_H).to_u64() + 2 + 2 * OVERSCAN
+    assert w.a11y.speak(list_id()).contains("2000 rows")
+    // The wheel reaches the last row, and it lies inside the list.
+    let list = rect(w, rows_id())
+    w.input_with(mut a, .Wheel { x: list.x + 50.0, y: list.y + 50.0, dy: 900_000.0 }, rv.desktop.draw, step_on)
+    show(mut w, a)
+    let last = a.processes.rows[a.processes.order[1999].to_u64()].process.id
+    assert rect(w, row_id(last)).bottom() <= list.bottom() + 0.5
+    assert rect(w, row_id(last)).y > list.y
+    assert built_rows(w, a) <= built + OVERSCAN
+}
+
+test "drawing, scrolling and selecting never sort again" {
+    let a = app_with(many(2000))
+    let w = open_at(a, 1000.0, 640.0)
+    assert a.processes.arranged == 1
+    for _ in 0..10u64 { show(mut w, a) }
+    send(mut w, mut a, .Wheel { dy: 400.0, body: 300.0 })
+    choose(mut w, mut a, 20)
+    press(mut w, mut a, .Down)
+    assert a.processes.arranged == 1
+    send(mut w, mut a, .SortBy(.Name))
+    assert a.processes.arranged == 2
+    send(mut w, mut a, .Search(Query.of("proc-1")))
+    assert a.processes.arranged == 3
+    feed(mut a, 12, many(2000))
+    assert a.processes.arranged == 4
+    assert a.processes.rows.len() == 2000
+}
+
+test "unknown values come last in both directions and ties keep the pid order" {
+    let a = made_up(30, "beta")
+    let b = made_up(20, "Alpha")
+    let c = made_up(10, "")
+    let d = made_up(40, "gamma")
+    c.memory = .None
+    c.threads = .None
+    c.user = .None
+    c.state = .Unknown
+    a.memory = .Some(5)
+    b.memory = .Some(5)
+    d.memory = .Some(0)
+    d.threads = .Some(9)
+    d.user = .Some("zed")
+    d.state = .Running
+    let s = app_with([a, b, c, d])
+    let w = open_at(s, 1000.0, 640.0)
+    for column in [Column.Memory, .Threads, .User, .State, .Name] {
+        for _ in 0..2u64 {
+            send(mut w, mut s, .SortBy(column))
+            assert shown_pids(s)[3] == 10
+        }
+    }
+    send(mut w, mut s, .SortBy(.Memory))
+    assert s.processes.descending
+    assert shown_pids(s) == [20, 30, 40, 10]
+    send(mut w, mut s, .SortBy(.Memory))
+    assert shown_pids(s) == [40, 20, 30, 10]
+    send(mut w, mut s, .SortBy(.Name))
+    assert shown_pids(s) == [20, 30, 40, 10]
+    send(mut w, mut s, .SortBy(.Pid))
+    assert shown_pids(s) == [10, 20, 30, 40]
+    let spoken = w.a11y.speak(row_id(pid_of(10)))
+    assert spoken.contains("Memory not available")
+    assert spoken.contains("CPU not available")
+    assert !spoken.contains("0 B")
+    // A real zero is not an unknown value.
+    assert w.a11y.speak(row_id(pid_of(40))).contains("Memory 0 B")
+}
+
+test "cpu sorts by the latest rate and says whose share it is" {
+    let list = many(3)
+    let a = app_with(list)
+    list[1].cpu_ns = .Some(1_000_000_000)
+    list[2].cpu_ns = .Some(3_000_000_000)
+    feed(mut a, 12, list)
+    assert shown_pids(a) == [12, 11, 10]
+    let w = open_at(a, 1000.0, 640.0)
+    let caption = page_id().child("main").child("caption")
+    assert w.a11y.speak(caption).contains("share of one core")
+    assert w.a11y.speak(row_id(pid_of(12))).contains("CPU 150.0%")
+    let cores = [rv.core.CoreTicks { busy: 1, total: 2 }; 4]
+    rv.sampler.Store.apply(mut a.store, .Cpu(rv.core.CpuReading { taken_ns: 12 * SECOND, cores: cores.to_vec() }), 12 * SECOND)
+    show(mut w, a)
+    assert w.a11y.speak(caption).contains("whole machine (4 cores)")
+    assert w.a11y.speak(row_id(pid_of(12))).contains("CPU 37.5%")
+    choose(mut w, mut a, 12)
+    let facts = panel_id().child("columns").child("facts")
+    assert w.a11y.speak(facts.child("cpu").child("value")).contains("37.5% of the machine, 150.0% of one core")
+}
+
+test "typing searches name, command and pid" {
+    let a = app_with([made_up(101, "editor"), made_up(202, "Browser"), made_up(303, "mailer")])
+    a.processes.rows[2].process.command = .Some("/opt/made-up/run --Profile=x")
+    let w = open_at(a, 1000.0, 640.0)
+    let field = page_id().child("main").child("top").child("search")
+    assert w.a11y.speak(field).contains("Search name, command or PID")
+    w.input_with(mut a, .Focus { id: field }, rv.desktop.draw, step_on)
+    w.input_with(mut a, .Commit { text: "bROW" }, rv.desktop.draw, step_on)
+    show(mut w, a)
+    assert a.processes.query == "bROW"
+    assert shown_pids(a) == [202]
+    send(mut w, mut a, .Search(Query.of("profile")))
+    assert shown_pids(a) == [303]
+    send(mut w, mut a, .Search(Query.of("10")))
+    assert shown_pids(a) == [101]
+    send(mut w, mut a, .Search(Query.of("nothing like this")))
+    assert shown_pids(a).len() == 0
+    assert w.a11y.speak(work_id().child("table").child("body").child("none").child("text")).contains("No process matches")
+    // A new reading keeps the search.
+    send(mut w, mut a, .Search(Query.of("edit")))
+    feed(mut a, 12, [made_up(101, "editor"), made_up(202, "Browser"), made_up(404, "editor")])
+    assert shown_pids(a) == [101, 404]
+}
+
+test "a long search is cut between characters" {
+    let long = ""
+    for _ in 0..30u64 { long.push("é") }
+    assert Query.of(long).text().len() == QUERY_MAX
+    long = "x"
+    for _ in 0..30u64 { long.push("é") }
+    assert Query.of(long).text().len() == QUERY_MAX - 1
+    assert Query.of("").text() == ""
+}
+
+test "the selection follows the process through sorting and refresh, and the panel says when it ends" {
+    let a = app_with(many(50))
+    let w = open_at(a, 1000.0, 640.0)
+    let list = rect(w, rows_id())
+    // The second row is pid 11.
+    click(mut w, mut a, list.x + 40.0, list.y + ROW_H * 1.5)
+    assert a.processes.selected is .Some(t) && t.id == pid_of(11)
+    assert w.focused() == list_id()
+    assert w.a11y.speak(row_id(pid_of(11))).contains("selected")
+    assert !w.a11y.speak(row_id(pid_of(12))).contains("selected")
+    send(mut w, mut a, .SortBy(.Memory))
+    feed(mut a, 12, many(50))
+    show(mut w, a)
+    assert a.processes.selected is .Some(t) && t.id == pid_of(11) && !t.gone
+    assert w.a11y.speak(panel_id().child("title").child("name")).contains("proc-1 (PID 11)")
+    // The same pid with another start time is another process.
+    let next = many(50)
+    next[1].id.start_us += 1
+    next[1].name = "newcomer"
+    feed(mut a, 14, next)
+    show(mut w, a)
+    assert a.processes.selected is .Some(t) && t.id == pid_of(11) && t.gone
+    assert w.a11y.speak(panel_id().child("ended")).contains("proc-1 (PID 11) has ended")
+    assert w.rect_of(terminate_id()) is .None
+    assert w.a11y.speak(list_id()).contains("has ended")
+    send(mut w, mut a, .SortBy(.Pid))
+    assert !w.a11y.speak(rows_id().child("11-${next[1].id.start_us}")).contains("selected")
+}
+
+test "a click below the last row selects nothing" {
+    let a = app_with(many(3))
+    let w = open_at(a, 1000.0, 640.0)
+    let table = rect(w, list_id())
+    click(mut w, mut a, table.x + 40.0, table.y + ROW_H * 4.5)
+    assert a.processes.selected is .None
+    assert w.focused() == list_id()
+}
+
+test "the keyboard moves the selection and keeps it visible" {
+    let a = app_with(many(200))
+    let w = open_at(a, 800.0, 560.0)
+    // The table is one Tab stop: search, seven headers, table, then the panel's button.
+    w.input_with(mut a, .Focus { id: page_id().child("main").child("top").child("search") }, rv.desktop.draw, step_on)
+    for _ in 0..8u64 { press(mut w, mut a, .Tab) }
+    assert w.focused() == list_id()
+    assert w.focus_visible()
+    press(mut w, mut a, .Enter)
+    assert a.processes.selected is .Some(t) && t.id == pid_of(10)
+    for _ in 0..40u64 { press(mut w, mut a, .Down) }
+    assert a.processes.selected is .Some(t) && t.id == pid_of(50)
+    let list = rect(w, rows_id())
+    let row = rect(w, row_id(pid_of(50)))
+    assert row.y >= list.y - 0.5 && row.bottom() <= list.bottom() + 0.5
+    press(mut w, mut a, .End)
+    assert a.processes.selected is .Some(t) && t.id == pid_of(209)
+    assert rect(w, row_id(pid_of(209))).bottom() <= list.bottom() + 0.5
+    press(mut w, mut a, .PageUp)
+    press(mut w, mut a, .Home)
+    assert a.processes.selected is .Some(t) && t.id == pid_of(10)
+    assert a.processes.offset == 0.0
+    assert w.a11y.speak(list_id()).contains("Selected: proc-0, PID 10")
+    press(mut w, mut a, .Tab)
+    assert w.focused() == terminate_id()
+}
+
+test "terminate asks first: Cancel has the focus, and Enter or Escape terminate nothing" {
+    let a = app_with(many(5))
+    let w = open_at(a, 800.0, 560.0)
+    choose(mut w, mut a, 12)
+    for key in [ui.KeyIn.Enter, .Space, .Escape] {
+        w.input_with(mut a, .Focus { id: terminate_id() }, rv.desktop.draw, step_on)
+        press(mut w, mut a, .Enter)
+        assert a.processes.dialog is .Some(t) && t.id == pid_of(12)
+        assert w.focused() == cancel_id()
+        press(mut w, mut a, key)
+        assert a.processes.dialog is .None
+        assert a.shared.terminate is .Idle
+        assert w.focused() == list_id()
+    }
+    send(mut w, mut a, .AskTerminate)
+    assert w.a11y.speak(dialog_id().child("who")).contains("proc-2 (PID 12)")
+    assert w.a11y.speak(dialog_id().child("lost")).contains("unsaved work will be lost")
+    assert w.a11y.speak(dialog_id().child("system")).contains("unstable or restart")
+    assert w.a11y.speak(dialog_id()).contains("dialog")
+    // Tab stays inside the dialog.
+    press(mut w, mut a, .Tab)
+    assert w.focused() == confirm_id()
+    press(mut w, mut a, .Enter)
+    assert a.shared.terminate == .Asked(pid_of(12))
+    assert a.processes.dialog is .None
+}
+
+test "the dialog keeps its process when the list behind it changes" {
+    let a = app_with(many(5))
+    let w = open_at(a, 1000.0, 640.0)
+    choose(mut w, mut a, 12)
+    send(mut w, mut a, .AskTerminate)
+    // Selection, sorting, search and a new reading, all behind the open dialog.
+    choose(mut w, mut a, 14)
+    send(mut w, mut a, .SortBy(.Name))
+    send(mut w, mut a, .Search(Query.of("proc-4")))
+    feed(mut a, 12, many(3))
+    show(mut w, a)
+    assert w.a11y.speak(dialog_id().child("who")).contains("proc-2 (PID 12)")
+    send(mut w, mut a, .ConfirmTerminate)
+    assert a.shared.terminate == .Asked(pid_of(12))
+}
+
+test "a reading that arrives behind the dialog can end its process, and then nothing is sent" {
+    let a = app_with(many(5))
+    let w = open_at(a, 1000.0, 640.0)
+    choose(mut w, mut a, 12)
+    send(mut w, mut a, .AskTerminate)
+    // Pid 12 now belongs to another process.
+    let next = many(5)
+    next[2].id.start_us += 7
+    feed(mut a, 12, next)
+    show(mut w, a)
+    assert w.a11y.speak(dialog_id().child("who")).contains("proc-2 (PID 12) has already ended")
+    assert w.rect_of(confirm_id()) is .None
+    assert w.focused() == cancel_id()
+    send(mut w, mut a, .ConfirmTerminate)
+    assert a.shared.terminate is .Idle
+}
+
+test "a failed reading or an empty list does not prove that a process ended" {
+    let a = app_with(many(5))
+    let w = open_at(a, 1000.0, 640.0)
+    choose(mut w, mut a, 12)
+    send(mut w, mut a, .AskTerminate)
+    send(mut w, mut a, .ConfirmTerminate)
+    let _ = rv.desktop.Shared.start_terminate(mut a.shared)
+    a.shared.terminate = .Done(rv.desktop.Terminated { id: pid_of(12) })
+    rv.sampler.Store.apply(mut a.store, .Failed { metric: .Processes, error: .Denied }, 12 * SECOND)
+    sync(mut a.processes, a.store)
+    show(mut w, a)
+    assert w.a11y.speak(notice_id()).contains("Waiting for a reading")
+    feed(mut a, 14, [])
+    show(mut w, a)
+    assert w.a11y.speak(notice_id()).contains("Waiting for a reading")
+    // The row stays, marked, until a reading no longer lists it.
+    feed(mut a, 16, many(5))
+    show(mut w, a)
+    assert w.a11y.speak(row_id(pid_of(12))).contains("State Ending")
+    feed(mut a, 18, many(2))
+    show(mut w, a)
+    assert w.a11y.speak(notice_id()).contains("proc-2 (PID 12) has ended")
+    assert w.rect_of(row_id(pid_of(12))) is .None
+}
+
+test "an accepted process stays marked after its notice is dismissed or replaced" {
+    let a = app_with(many(5))
+    let w = open_at(a, 1000.0, 640.0)
+    for pid in [12u32, 13] {
+        choose(mut w, mut a, pid)
+        send(mut w, mut a, .AskTerminate)
+        send(mut w, mut a, .ConfirmTerminate)
+        a.shared.terminate = .Done(rv.desktop.Terminated { id: pid_of(pid) })
+    }
+    send(mut w, mut a, .DismissNotice)
+    assert w.rect_of(notice_id()) is .None
+    assert w.a11y.speak(row_id(pid_of(12))).contains("State Ending")
+    assert w.a11y.speak(row_id(pid_of(13))).contains("State Ending")
+    feed(mut a, 12, many(3))
+    assert a.processes.ending.len() == 1
+    feed(mut a, 14, many(2))
+    assert a.processes.ending.len() == 0
+}
+
+test "every outcome is told in words, and a refused process is not marked as ending" {
+    let a = app_with(many(5))
+    let w = open_at(a, 1000.0, 640.0)
+    let cases: [(rv.core.CollectError, str); 5] = [
+        (.Denied, "Denied: proc-2 (PID 12) was not terminated"),
+        (.Gone, "had already ended"),
+        (.Unsupported, "does not support it"),
+        (.Malformed, "could not be read"),
+        (.Os { code: 87 }, "failed with code 87"),
+    ]
+    for (error, words) in cases {
+        choose(mut w, mut a, 12)
+        send(mut w, mut a, .AskTerminate)
+        send(mut w, mut a, .ConfirmTerminate)
+        assert w.a11y.speak(notice_id()).contains("Asking the system")
+        a.shared.terminate = .Done(rv.desktop.Terminated { id: pid_of(12), error: .Some(error) })
+        show(mut w, a)
+        assert w.a11y.speak(notice_id()).contains(words)
+        assert w.a11y.speak(row_id(pid_of(12))).contains("State Sleeping")
+    }
+}
+
+/// Counts the calls and answers by pid. It never touches a process.
+service Calls {
+    fn note(id: rv.core.ProcessId) -> ()
+    fn count() -> u32
+}
+layer Counter(): Calls {
+    let calls: std.sync.Atomic<u32> = std.sync.Atomic.new(0u32)
+    fn note(_id: rv.core.ProcessId) -> () { let _ = calls.fetch_add(1u32, .AcqRel) }
+    fn count() -> u32 { calls.load(.Acquire) }
+}
+layer FakeControl: rv.core.ProcessControl needs { Calls } {
+    fn terminate(id: rv.core.ProcessId) fails { rv.core.CollectError } {
+        Calls.note(id)
+        if id.pid == 13 { fail .Denied }
+    }
+}
+
+test "one confirmed request runs exactly once, off the UI thread" {
+    provide { std.tasks.PoolTasks, Counter(), FakeControl } {
+        let a = app_with(many(5))
+        let w = open_at(a, 1000.0, 640.0)
+        let asks = std.sync.Channel.new<rv.core.ProcessId>(1)
+        let answers = std.sync.Channel.new<rv.desktop.Terminated>(1)
+        let seen: Vec<rv.desktop.Terminated> = []
+        scope {
+            let lane = fork { terminate_lane(asks, answers) }
+            for pid in [12u32, 13] {
+                choose(mut w, mut a, pid)
+                send(mut w, mut a, .AskTerminate)
+                send(mut w, mut a, .ConfirmTerminate)
+                // A second press, and the main loop passing by again, start nothing.
+                send(mut w, mut a, .ConfirmTerminate)
+                let started = 0u32
+                for _ in 0..3u64 {
+                    if rv.desktop.Shared.start_terminate(mut a.shared) is .Some(id) {
+                        started += 1
+                        let _ = asks.try_send(id)
+                    }
+                }
+                assert started == 1
+                send(mut w, mut a, .AskTerminate)
+                assert a.processes.dialog is .None
+                assert w.a11y.speak(terminate_id()).contains("dimmed")
+                if answers.recv_timeout(5 * SECOND) is .Ok(answer) {
+                    a.shared.terminate = .Done(answer)
+                    seen.push(answer)
+                }
+            }
+            asks.close()
+            std.tasks.Task.join_ok(move lane)
+        }
+        std.sync.Channel.release(move asks)
+        std.sync.Channel.release(move answers)
+        assert Calls.count() == 2
+        assert seen.len() == 2
+        assert seen[0] == rv.desktop.Terminated { id: pid_of(12) }
+        assert seen[1] == rv.desktop.Terminated { id: pid_of(13), error: .Some(.Denied) }
+    }
+}
+
+test "loading, unavailable and stale are never shown as current values" {
+    let a = rv.desktop.State.new()
+    a.shared.page = .Processes
+    let w = open_at(a, 1000.0, 640.0)
+    let state = page_id().child("main").child("state")
+    assert w.a11y.speak(state.child("label")).contains("Loading")
+    feed(mut a, 10, many(5))
+    show(mut w, a)
+    assert w.rect_of(row_id(pid_of(10))) is .Some(_)
+    let stale = page_id().child("main").child("stale").child("state").child("content").child("title")
+    assert w.rect_of(stale) is .None
+    rv.sampler.Store.tick(mut a.store, 60 * SECOND)
+    show(mut w, a)
+    assert w.a11y.speak(stale).contains("Stale")
+    rv.sampler.Store.apply(mut a.store, .Failed { metric: .Processes, error: .Denied }, 61 * SECOND)
+    show(mut w, a)
+    assert w.a11y.speak(state.child("content").child("message")).contains("Denied")
+    assert w.rect_of(row_id(pid_of(10))) is .None
+}
+
+test "the command is only in the panel, and it is cut" {
+    let long = made_up(10, "worker")
+    let command = "/opt/made-up/worker"
+    for _ in 0..100u64 { command.push(" --option") }
+    long.command = .Some(command)
+    let bare = made_up(11, "bare")
+    bare.command = .None
+    let a = app_with([long, bare])
+    let w = open_at(a, 1000.0, 640.0)
+    assert !w.a11y.speak(row_id(pid_of(10))).contains("--option")
+    choose(mut w, mut a, 10)
+    let value = panel_id().child("command").child("value")
+    let said = w.a11y.speak(value)
+    assert said.contains("/opt/made-up/worker --option")
+    // `speak` writes "?" for each byte of the ellipsis.
+    assert said.contains("???")
+    assert short("ééé", 2) == "éé…"
+    assert short("ééé", 3) == "ééé"
+    assert said.len() < COMMAND_MAX + 40
+    choose(mut w, mut a, 11)
+    assert w.a11y.speak(value).contains("Not available")
+}
+
+test "a parent that started later only reuses the pid" {
+    let child = made_up(50, "child")
+    child.parent = 9
+    let parent = made_up(9, "parent")
+    let rows = [Row { process: parent.clone() }, Row { process: child.clone() }]
+    assert parent_text(rows, child) == "parent (PID 9)"
+    rows[0].process.id.start_us = child.id.start_us + 1
+    assert parent_text(rows, child) == "PID 9, no longer running"
+    child.parent = 0
+    assert parent_text(rows, child) == "None"
+    assert start_text(1_700_000_000_123_456) == "2023-11-14 22:13:20 UTC"
+    assert start_text(0) == "Not available"
+}
+
+test "a gap stays in the cpu history, which ends at the chart range" {
+    let store = rv.sampler.Store.new()
+    let p = made_up(10, "worker")
+    for i in 0..60u64 {
+        p.cpu_ns = if i == 50 { .None } else { .Some(i * SECOND) }
+        rv.sampler.Store.apply(mut store, .Processes(rv.core.ProcessReading { taken_ns: (10 + i * 2) * SECOND, processes: [p.clone()] }), (10 + i * 2) * SECOND)
+    }
+    let one = spark_data(store, p.id, 2, 1)
+    assert one.len() == 30
+    assert one[29] is .Some(v) && v > 24.9 && v < 25.1
+    let gaps: u64 = 0
+    for point in one { if point is .None { gaps += 1 } }
+    assert gaps > 0
+    assert spark_data(store, p.id, 2, 10).len() >= 59
+}
+
+test "everything fits the smallest and a large window, in every state" {
+    for (width, height) in [(800.0f32, 560.0f32), (1000.0f32, 640.0f32), (1500.0f32, 900.0f32)] {
+        let a = app_with(many(300))
+        let w = open_at(a, width, height)
+        choose(mut w, mut a, 12)
+        send(mut w, mut a, .AskTerminate)
+        send(mut w, mut a, .ConfirmTerminate)
+        rv.sampler.Store.tick(mut a.store, 60 * SECOND)
+        show(mut w, a)
+        let caption = rect(w, page_id().child("main").child("caption"))
+        assert caption.h > 0.0 && caption.bottom() <= height - 19.0
+        let panel = rect(w, panel_id())
+        assert panel.h > 0.0 && panel.right() <= width - 19.0
+        assert rect(w, rows_id()).h >= ROW_H * 2.0
+        assert rect(w, work_id().child("table")).right() <= width - 19.0
+    }
+}

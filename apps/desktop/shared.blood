@@ -14,6 +14,27 @@ pub struct Shared {
     /// The range every chart shows now: 1, 5 or 10 minutes. It starts at
     /// `settings.chart_minutes`, and changing it does not change that default.
     pub chart_minutes: u64 = 1
+    /// The one terminate request of the Processes page.
+    pub terminate: Terminate = .Idle
+}
+
+/// How a terminate request ended. No error means that the system accepted it, which is not
+/// yet proof that the process is gone.
+@derive(Copy, Eq, Show)
+pub struct Terminated { pub id: rv.core.ProcessId, pub error: Option<rv.core.CollectError> = .None }
+
+/// One terminate request at a time. The Processes page asks; the main loop starts it exactly
+/// once and stores the outcome.
+@derive(Copy, Eq, Show)
+pub enum Terminate { Idle, Asked(rv.core.ProcessId), Running(rv.core.ProcessId), Done(Terminated) }
+
+/// Takes a request that has not started yet and marks it as running, so it cannot start twice.
+pub fn Shared.start_terminate(mut app: Shared) -> Option<rv.core.ProcessId> {
+    if app.terminate is .Asked(id) {
+        app.terminate = .Running(id)
+        return .Some(id)
+    }
+    .None
 }
 
 /// Whether the dark palette is in use: `rv.widgets.palette(Shared.dark(app))`.

@@ -33,6 +33,9 @@ pub fn main() -> u8 {
         // `Shell.every` would do the same, but each of its messages redraws the window.
         r.set_idle_wait_ms(DRAIN_MS)
         let ch = std.sync.Channel.new<rv.core.Update>(rv.sampler.UPDATE_CHANNEL_CAP)
+        // One slot each: only one terminate request can be open at a time.
+        let asks = std.sync.Channel.new<rv.core.ProcessId>(1)
+        let answers = std.sync.Channel.new<Terminated>(1)
         let stop = std.sync.Atomic.new(false)
         let s = State.new()
         scope {
@@ -40,16 +43,23 @@ pub fn main() -> u8 {
                 let sink = ch.sink()
                 rv.sampler.run_lanes(rv.sampler.Config {}, move sink, stop)
             }
+            let terminator = fork { views.processes.terminate_lane(asks, answers) }
             while r.next(mut s, shell, draw_window, on) {
+                if Shared.start_terminate(mut s.shared) is .Some(id) { let _ = asks.try_send(id) }
                 let before = metric_states(s.store)
                 let now_ns = r.now_ns()
                 rv.sampler.Store.tick(mut s.store, now_ns)
                 // A quiet metric turns stale without any update.
                 let changed = metric_states(s.store) != before
+                if answers.try_recv() is .Ok(answer) {
+                    s.shared.terminate = .Done(answer)
+                    changed = true
+                }
                 while true {
                     match ch.try_recv() {
                         .Ok(update) => {
                             rv.sampler.Store.apply(mut s.store, update, now_ns)
+                            if update is .Processes(_) { views.processes.sync(mut s.processes, s.store) }
                             changed = true
                         }
                         .Err(_) => break,
@@ -59,8 +69,12 @@ pub fn main() -> u8 {
             }
             r.close()
             stop.store(true, .Release)
+            asks.close()
             std.tasks.Task.join_ok(move task)
+            std.tasks.Task.join_ok(move terminator)
         }
+        std.sync.Channel.release(move asks)
+        std.sync.Channel.release(move answers)
         std.sync.Channel.release(move ch)
         0
     }
