@@ -15,7 +15,7 @@ Integrator only. Values: `todo`, `active`, `review`, `merged`, `blocked`.
 | F08 | merged | `feat/F08-metric-views` | #12 | Verified on Windows 11 (234 tests; 1.04% to 1.56% of one core per page, about 140 MB). Linux and macOS not run. Agrees with performance counters and CIM; not compared with the Task Manager window. The pull request says that 500 ms keeps 5 minutes; that was true before F12, now it keeps 10. For F13: 150% scaling, a real screen reader, and 500 ms with charts. Later: `Store.process_count`, so the Overview does not copy the process list, and a busy-time history for Linux disks. |
 | F09 | merged | `feat/F09-process-view` | #10 | Verified on Windows 11 (181 tests; page visible: 1.51% of one core, 145 MB). Linux and macOS not run. For F13: Denied tested with fakes only, no real screen reader, and closing waits for a terminate call that hangs. Later: the dialog covers the page but not the sidebar; start times are in UTC. |
 | F10 | merged | `feat/F10-gpu` | #13 | Verified on Windows 11 with an RTX 3060 (271 tests; load 44.5% against 45.4% in nvidia-smi, memory and temperature match). Power in watts is not met: it needs NVML, which needs `std.Unsafe` in the app; the owner can still decide, see `packages/gpu/README.md`. Leak check by 2,100 counted reads, not by one hour. Untested: Intel, AMD on Windows, several GPUs, a PC without a GPU driver, Linux and macOS. NVIDIA and Intel on Linux are `Unsupported`. |
-| F11 | active | `feat/F11-sensors` | | |
+| F11 | merged | `feat/F11-sensors` | #14 | Verified on Windows 11 without a battery (307 tests). No real battery and no real temperature sensor was ever read: Linux, macOS and every battery case are fixtures only. Windows and macOS give no CPU temperature to a normal program, and the page explains it. |
 | F12 | merged | `feat/F12-settings` | #11 | Verified on Windows 11 (211 tests; restart, damaged, newer and read-only files). Linux and macOS not run. At 500 ms the app uses 2.03% of a core before live charts, against a 2% limit; the default of 1 s uses 1.09%. For F13: measure 500 ms again with charts. The UI library does not report a maximised window, so the app guesses from the size. |
 | F13 | todo | `feat/F13-hardening` | | |
 | F14 | todo | `feat/F14-release` | | |
@@ -23,3 +23,16 @@ Integrator only. Values: `todo`, `active`, `review`, `merged`, `blocked`.
 ## Wave 1 closed (2026-12-30)
 
 Checked on Windows 11 from `main` at `ef7b750`: `tools/verify.ps1` passes with 159 tests, and the release build of the desktop app ran for 30 s with all merged collectors: 1.3% of one core, 137 MB working set, closed in 254 ms. The views are still stubs, so the cost with live charts must be measured in F08. The owner started wave 2 the same day: F08, F09, F10 and F12 first, F11 when a slot is free. Before it, the integrator connected the views to the store and to `rv.desktop.Shared`.
+
+## Wave 2 closed (2026-12-30)
+
+Checked on Windows 11 from `main` at `c5f6516`: `tools/verify.ps1` passes with 308 tests. Four windows of the release build ran together for 30 s, about 400 processes, 800x560:
+
+| Page | Interval | CPU, one core | Working set | Close |
+|---|---|---|---|---|
+| Overview | 1 s | 1.72% | 145 MB | 154 ms |
+| CPU | 1 s | 1.46% | 146 MB | 544 ms |
+| Processes | 1 s | 1.35% | 145 MB | 287 ms |
+| CPU | 500 ms | 1.61% | 147 MB | 249 ms |
+
+All budgets are met in this short run. Memory over one hour, start-up time, sleep and resume, unplugged devices and 150% scaling are for F13. Wave 3 waits for the owner's word. Open owner decisions: GPU power in watts (needs `std.Unsafe`), the licence, and code signing.
