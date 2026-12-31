@@ -1,6 +1,6 @@
 # Performance and hardening
 
-What F13 measured, on which system, and what is still unknown. The budgets are in `docs/plan/architecture.md`.
+What was measured, on which system, and what is still unknown. The budgets are in [architecture.md](architecture.md).
 
 **Only Windows was measured**: Windows 11, 24 logical cores, 96 dpi, 320 to 400 processes, in normal use by its owner. The app cross-lowers for Linux and macOS, but nothing here was run on them.
 
@@ -22,7 +22,7 @@ If the app ends before the script closes it, the error says whether the window w
 
 ## Budgets
 
-Release build with #16 and #17, 800x560, dark theme, 1 minute range, about 330 to 350 processes. Each run waits 10 seconds and then measures 60, as the plan asks (`-Seconds 60`). CPU is percent of one core.
+Release build with #16 and #17, 800x560, dark theme, 1 minute range, about 330 to 350 processes. Each run waits 10 seconds and then measures 60, as `-Seconds 60` does. CPU is percent of one core.
 
 | Run | CPU (under 2%) | Million cycles per second | Working set (under 250 MB) | Exit (under 1 s) | First value, median and slowest (under 2 s) |
 |---|---|---|---|---|---|
@@ -49,7 +49,19 @@ Every run ended with exit code 0. The first CPU rate, which needs two samples, t
 | USER objects | 18 | 18 | 16 to 18 |
 | Threads | 25 | 25 | 24 to 28 |
 
-**Memory grew a little**, and the plan asks for no growth: 1.8 MB of working set and 1.6 MB of private memory, about 1%. Most of it came between minute 40 (150.88 MB) and minute 50 (151.90 MB); after that it was flat. A trend line from minute 20 gives 3.1 MB per hour. One hour cannot tell whether this is a late step or a slow growth. Handles, objects and threads show no growth that stands out from their normal movement.
+**Memory grew a little**, and the budget asks for no growth: 1.8 MB of working set and 1.6 MB of private memory, about 1%. Most of it came between minute 40 (150.88 MB) and minute 50 (151.90 MB); after that it was flat. A trend line from minute 20 gives 3.1 MB per hour. One hour cannot tell whether this is a late step or a slow growth. Handles, objects and threads show no growth that stands out from their normal movement.
+
+## Three hours
+
+181 minutes on 2026-12-31 with version 0.1.0, on the Processes page at 1000 ms, behind all other windows, while the computer was in normal use. The app closed in 446 ms with exit code 0, missed no budget of the script and used 1.29% of one core on average.
+
+| | Minute 10 | 60 | 90 | 150 | 170 | End |
+|---|---|---|---|---|---|---|
+| Private memory, MB | 207.95 | 213.06 | 214.10 | 214.09 | 217.53 | 216.54 |
+| Handles | 499 | 496 | 495 | 497 | 497 | 497 |
+| Threads | 26 | 25 | 25 | 25 | 25 | 25 |
+
+**No steady leak was seen.** Private memory rose by 6 MB in the first 70 minutes and then stayed at 214.1 MB for 90 minutes. Near minute 160 it rose by 3.4 MB, while other programs were being built on the computer, and it had fallen by 1 to 2 MB at the end. It is still 8.5 MB above minute 10, so the budget of no growth is not met to the letter. GDI and USER objects did not grow. The working set says little here: it fell from 169 to 37 MB, most likely because the computer ran short of memory and Windows trimmed it.
 
 ## Where the time goes
 
@@ -72,11 +84,19 @@ The app keeps sampling, because the histories must stay complete, and it keeps d
 
 ## Sleep, displays and devices
 
-No setting of the measured computer was changed for this, and nothing was unplugged. The scenarios are covered by tests that draw every page after a two-hour sleep, a clock of the readings that goes back an hour, devices that disappear, the same devices back with other counters, and at pixel scales 1, 1.5 and 2 (#18). None of them traps, and no jump is shown as a rate.
+Nothing was unplugged for this. The scenarios are covered by tests that draw every page after a two-hour sleep, a clock of the readings that goes back an hour, devices that disappear, the same devices back with other counters, and at pixel scales 1, 1.5 and 2 (#18). None of them traps, and no jump is shown as a rate.
 
-What only real hardware can show is this checklist.
+What only real hardware can show is the checklist below. On 2026-12-31 steps 3, 8 and 9 were done on the measured computer, by a script:
 
-### Owner checklist, about ten minutes
+| Step | Result |
+|---|---|
+| 3, display scale 100%, 150%, 100% | All nine pages were sharp and nothing was cut off at 150%. Clicks on eight page buttons opened the right pages. |
+| 8, minimise and restore | No gap in the CPU chart, after 40 seconds and not a full minute |
+| 9, close | 247 and 262 ms, exit code 0 |
+
+**Steps 1, 2, 4, 5, 6 and 7 were not done**: sleep and wake, two displays, a USB drive, and losing the network.
+
+### Manual checklist, about ten minutes
 
 Open Resource Viewer and choose the 1 minute range. After every step the window must still be open and its values must move. Write down anything else, with the page and the time.
 
@@ -108,7 +128,7 @@ Open Resource Viewer and choose the 1 minute range. After every step the window 
 - Tests end with exit code 53, "DLL not found", until the folder with LLVM's `clang_rt.asan_dynamic-x86_64.dll` is on `PATH`. With it, 7 of the 26 sampler tests run and pass; the other 19 still do not start.
 - The desktop app does not link: `malloc` and `free` are defined both by the sanitizer and by the C runtime.
 
-The console probe does build and run with `--asan`. It read every metric with the real Windows collectors, 62 rounds in a row, and the sanitizer reported nothing. **The run on Linux that the plan asks for was not done**: no Linux computer was used.
+The console probe does build and run with `--asan`. It read every metric with the real Windows collectors, 62 rounds in a row, and the sanitizer reported nothing. **There was no run on Linux**: no Linux computer was used.
 
 ## Tests that depend on the clock
 

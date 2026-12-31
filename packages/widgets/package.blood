@@ -1,6 +1,4 @@
 /// `rv.widgets`: chart, card and formatting widgets shared by every view.
-/// F00 ships the signatures with placeholder drawing; F07
-/// (docs/plan/features/F07-ui-shell.md) owns the implementation.
 Package {
     name: "rv.widgets"
     version: "0.1.0"

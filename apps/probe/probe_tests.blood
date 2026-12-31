@@ -28,7 +28,7 @@ test "a shorter previous round is read safely" {
     assert text.contains("disk: 1 device(s)")
 }
 
-test "read_all reports every metric under the F00 stubs" {
+test "read_all reports every metric without a file system" {
     provide { std.sys.Fs.Empty, rv.cpu.Live, rv.memory.Live, rv.disk.Live, rv.disk.volumes.Live, rv.network.Live, rv.processes.Live, rv.gpu.Live, rv.sensors.Live } {
         let out = read_all()
         assert out.len() == 8

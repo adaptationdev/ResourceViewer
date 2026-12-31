@@ -1,5 +1,5 @@
 /// `rv.sampler`: background lanes that run collectors, and the store that turns
-/// raw readings into display-ready series. See docs/plan/features/F06-sampler.md.
+/// raw readings into display-ready series. See docs/architecture.md.
 Package {
     name: "rv.sampler"
     version: "0.1.0"

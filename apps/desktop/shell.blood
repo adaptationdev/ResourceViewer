@@ -1,7 +1,6 @@
 /// The desktop shell: the sidebar, the page enum, and the glue that joins every
 /// view through `View.scope` and `Cmds.scope`. Each view keeps its own `State`,
 /// `Msg`, `draw` and `on` in `views/`; the shell only wraps and routes.
-/// F07 owns the window, the theme, keyboard navigation and the live main loop.
 namespace rv.desktop
 
 pub const PAGES: [str; 9] = [

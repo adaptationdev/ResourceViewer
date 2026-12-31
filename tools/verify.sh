@@ -31,8 +31,7 @@ echo '== run probe once'
 echo '== cross-lower windows ir'
 blood build rv.probe.main --emit ir --target windows-x64 -o out/ir-windows
 
-# The other Unix target: CI builds the probe natively on each OS, so this
-# catches only type and symbol mistakes, like the IR emit above.
+# The other Unix target: this catches only type and symbol mistakes, like the IR emit above.
 echo '== cross-lower macos ir (or the other way around on a mac)'
 if [ "$(uname -s)" = "Darwin" ]; then
     blood build rv.probe.main --emit ir --target linux-x64 -o out/ir-linux

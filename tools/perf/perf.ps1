@@ -37,7 +37,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-# From docs/plan/architecture.md. Do not raise them to make a run pass.
+# From docs/architecture.md. Do not raise them to make a run pass.
 $Budget = @{ CpuPercent = 2.0; MemoryMb = 250.0; ExitMs = 1000; FirstValueMs = 2000 }
 
 Add-Type -Namespace RvPerf -Name Native -MemberDefinition @'

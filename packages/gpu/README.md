@@ -53,7 +53,7 @@ To add it later:
 - `rv.gpu` needs `LoadLibraryExW`, `GetProcAddress`, `FreeLibrary` and `@indirect` in its symbols, and the NVML calls.
 - The cost is that code in those two program roots may then use raw pointers, which the compiler refuses today.
 
-The owner has not decided on this. Until then `watts` is `None` on Windows. The driver does report power as a share of the card's limit, but that is not watts, so it is not shown.
+This is not done, to keep raw pointers out of the app, so `watts` is `None` on Windows. The driver does report power as a share of the card's limit, but that is not watts, so it is not shown.
 
 ## Other limits
 

@@ -80,7 +80,7 @@ pub struct ProcessReading { pub taken_ns: u64 = 0, pub processes: Vec<Process> =
 pub enum GpuLoad { Ratio(f32), BusyNs(u64) }
 @derive(Eq, Show, std.Json)
 pub struct Gpu {
-    /// Identifies one GPU in a reading; F10 keeps names unique, appending an
+    /// Identifies one GPU in a reading; `rv.gpu` keeps names unique, appending an
     /// index when a machine has two identical cards.
     pub name: str
     pub load: Option<GpuLoad> = .None

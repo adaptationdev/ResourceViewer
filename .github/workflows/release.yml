@@ -1,6 +1,6 @@
-# Release builds only, by the owner's decision: version tags and runs by hand.
+# Release builds only: version tags and runs by hand.
 # Never on branches, pull requests or a schedule. Standard hosted runners only.
-# A tag makes a draft release; the owner publishes it.
+# A tag makes a draft release; a maintainer publishes it.
 name: release
 
 on:
