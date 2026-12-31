@@ -443,7 +443,11 @@ test "the list contains this process" {
     provide { std.sys.SystemFs, rv.processes.Live } {
         let me: u32 = std.os.current_pid()
         let reading: rv.core.ProcessReading = rv.core.ProcessReading {}
-        // The scans before the last one are this process's CPU time.
+        // Windows books CPU time at clock ticks, about 16 ms apart. The three scans can take
+        // less than one on a fast machine, so use enough CPU for several ticks first.
+        let until: u64 = std.perf.now_ns() + 100_000_000
+        let spins: u64 = 0
+        while std.perf.now_ns() < until { spins = spins.wrapping_add(1).black_box() }
         for _run in 0..3u64 {
             reading = try { rv.core.Processes.read()? } catch {
                 _ => { assert false; return }
