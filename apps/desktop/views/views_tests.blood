@@ -424,3 +424,107 @@ test "full charts drop nothing and draw in both themes" {
         assert heard(w).contains("Last 10 m")
     }
 }
+
+/// One reading of every metric. `moved` is the device counters, `gone` a computer without devices.
+/// `behind_s` is how far the clock of the readings is behind the clock of the window.
+fn give_all(mut app: State, at_s: u64, moved: u64, gone: bool, behind_s: u64 = 0) {
+    let taken_ns = (at_s - behind_s) * SEC
+    let busy = moved % 100_000
+    give(mut app, .Cpu(rv.core.CpuReading { taken_ns, cores: [rv.core.CoreTicks { busy, total: 200_000 }] }), at_s)
+    give(mut app, .Memory(rv.core.MemoryReading { total: 16 << 30, available: 12 << 30 }), at_s)
+    give(mut app, .Disk(rv.core.DiskReading { taken_ns, devices: if gone { [] } else { [disk("Disk A", moved)] } }), at_s)
+    give(mut app, .Volumes(rv.core.VolumeReading { volumes: if gone { [] } else { [volume("/data", 1000 << 20, 250 << 20)] } }), at_s)
+    give(mut app, .Net(rv.core.NetReading { taken_ns, interfaces: if gone { [] } else { [nic("lan-test", moved, .Up, false)] } }), at_s)
+    give(mut app, .Gpus(rv.core.GpuReading { taken_ns, gpus: if gone { [] } else { [rv.core.Gpu { name: "Example GPU", load: .Some(.BusyNs(moved * 1000)), celsius: .Some(50.0) }] } }), at_s)
+    let one = rv.core.Process { id: rv.core.ProcessId { pid: 7, start_us: 1 }, name: "example", cpu_ns: .Some(moved * 1000) }
+    give(mut app, .Processes(rv.core.ProcessReading { taken_ns, processes: if gone { [] } else { [one] } }), at_s)
+    views.processes.sync(mut app.processes, app.store)
+    give(mut app, .Sensors(rv.core.SensorReading {
+        temperatures: if gone { [] } else { [rv.core.Temperature { label: "Example", celsius: 40.0 }] },
+        battery: if gone { .None } else { .Some(rv.core.Battery { ratio: 0.8, charging: .Some(true) }) },
+    }), at_s)
+}
+
+/// Draws every page in one window that moves between displays: other scale, other size.
+fn draw_everywhere(mut app: State, stale: bool) {
+    let w = ui.Scene.new<Msg>(MIN_W, MIN_H)
+    for i in 0..9u64 {
+        app.shared.page = page_at(i)
+        for (scale, width, height) in [(1.0f32, MIN_W, MIN_H), (1.5f32, 1280.0f32, 720.0f32), (2.0f32, MIN_W, MIN_H)] {
+            w.set_pixel_scale(scale)
+            w.input_with(mut app, .Resize { width, height }, draw, on_harness)
+            repaint(mut w, app)
+            let said = heard(w)
+            assert w.rect_of(ui.key("window")) is .Some(r) && r.w == width && r.h == height
+            // Settings shows no metric.
+            assert i == 8 || said.contains("Stale") == stale
+            // The devices move 1000 bytes a second. A total shown as a rate would be far larger.
+            for wrong in ["NaN", "nan", "inf", "GiB/s", "TiB/s", "GB/s", "TB/s"] {
+                assert !said.contains(wrong)
+            }
+        }
+    }
+}
+
+test "every page survives sleep, clock steps, lost devices and another display scale" {
+    let app = State.new()
+    let at: u64 = 100_000
+    let moved: u64 = 5_000_000
+    for _ in 0..5 { at += 1; moved += 1000; give_all(mut app, at, moved, false) }
+    draw_everywhere(mut app, false)
+    // The computer slept for two hours. The page is drawn before the first new reading arrives.
+    at += 7200
+    rv.sampler.Store.tick(mut app.store, at * SEC)
+    draw_everywhere(mut app, true)
+    // Much was moved just before the sleep and none of it is a rate.
+    moved += 900_000_000_000_000
+    for _ in 0..3 { at += 1; moved += 1000; give_all(mut app, at, moved, false) }
+    draw_everywhere(mut app, false)
+    // The clock of the readings goes back an hour and stays there.
+    for _ in 0..3 { at += 1; moved += 1000; give_all(mut app, at, moved, false, 3600) }
+    draw_everywhere(mut app, false)
+    for _ in 0..3 { at += 1; give_all(mut app, at, 0, true, 3600) }
+    draw_everywhere(mut app, false)
+    // The devices come back under the same names, with small counters and then with huge ones.
+    for start in [10u64, 900_000_000_000_000u64] {
+        moved = start
+        for _ in 0..3 { at += 1; moved += 1000; give_all(mut app, at, moved, false, 3600) }
+        draw_everywhere(mut app, false)
+        at += 1
+        give_all(mut app, at, 0, true, 3600)
+    }
+}
+
+/// Whether what a screen reader says is about something a person can operate.
+fn is_control(said: str) -> bool {
+    for role in [", button", ", switch", ", radio button", ", text field"] {
+        if said.contains(role) { return true }
+    }
+    false
+}
+
+test "Tab reaches every control of every page, and each one has a name and shows its focus" {
+    for i in 0..9u64 {
+        let app = State.new()
+        app.shared.page = page_at(i)
+        for t in 1..4u64 { give_all(mut app, t, t * 1000, false) }
+        let w = paint(app, MIN_W, MIN_H)
+        let reached: Vec<ui.Id> = []
+        for _ in 0..60 {
+            w.input_with(mut app, .Key { key: .Tab }, draw, on_harness)
+            repaint(mut w, app)
+            let id = w.focused()
+            if reached.contains(id) { break }
+            assert w.focus_visible()
+            let said = w.a11y.speak(id)
+            assert is_control(said) && !said.starts_with(",")
+            reached.push(id)
+        }
+        // Nine pages, the theme switch and the page's own controls.
+        assert reached.len() > 10
+        for at in 0..w.slab.shown.id.len() {
+            let id = w.slab.shown.id[at]
+            assert !is_control(w.a11y.speak(id)) || reached.contains(id)
+        }
+    }
+}
