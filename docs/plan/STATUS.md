@@ -16,7 +16,7 @@ Integrator only. Values: `todo`, `active`, `review`, `merged`, `blocked`.
 | F09 | merged | `feat/F09-process-view` | #10 | Verified on Windows 11 (181 tests; page visible: 1.51% of one core, 145 MB). Linux and macOS not run. For F13: Denied tested with fakes only, no real screen reader, and closing waits for a terminate call that hangs. Later: the dialog covers the page but not the sidebar; start times are in UTC. |
 | F10 | active | `feat/F10-gpu` | | |
 | F11 | active | `feat/F11-sensors` | | |
-| F12 | active | `feat/F12-settings` | | |
+| F12 | merged | `feat/F12-settings` | #11 | Verified on Windows 11 (211 tests; restart, damaged, newer and read-only files). Linux and macOS not run. At 500 ms the app uses 2.03% of a core before live charts, against a 2% limit; the default of 1 s uses 1.09%. For F13: measure 500 ms again with charts. The UI library does not report a maximised window, so the app guesses from the size. |
 | F13 | todo | `feat/F13-hardening` | | |
 | F14 | todo | `feat/F14-release` | | |
 

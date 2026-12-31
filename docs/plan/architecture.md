@@ -86,7 +86,7 @@ NVML is loaded at run time. A machine without it is a normal case, not an error.
 - The channel is bounded. When it is full, drop the new reading; never block a lane.
 - The main loop drains the channel after each `Runner.next`, applies updates to `Store`, and calls `invalidate` only when something changed. `Runner.set_idle_wait_ms(100)` wakes it; `Shell.every` is not used because each of its messages redraws the window.
 - On close: set `stop`, close the channel, join lanes. Lanes sleep in slices of at most 200 ms so exit stays quick.
-- `Store` keeps 600 one-second points per series in ring buffers. Charts reduce to at most 240 points, keeping peaks.
+- `Store` keeps ten minutes for the fast lane (600 points, 1,200 at 500 ms) and 600 points for the other series, in ring buffers. A new fast interval starts the fast histories again. Charts reduce to at most 240 points, keeping peaks.
 
 [reference/live-chart-spike.blood.txt](reference/live-chart-spike.blood.txt) is a running version of this loop.
 
