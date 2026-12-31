@@ -1,7 +1,10 @@
-/// `rv.settings`: user settings kept between runs. F00 ships the signatures with
-/// stub bodies; F12 (docs/plan/features/F12-settings.md) owns the implementation.
+/// `rv.settings`: user settings kept between runs, in one JSON file per user.
+/// The file and environment services come from the caller, so this package needs no
+/// capability of its own and its tests never reach a real folder.
 Package {
     name: "rv.settings"
     version: "0.1.0"
     caps: []
+    // Test layers wrap the in-memory file system to make it fail.
+    test_caps: [.Fs]
 }

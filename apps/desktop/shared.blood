@@ -16,6 +16,10 @@ pub struct Shared {
     pub chart_minutes: u64 = 1
     /// The one terminate request of the Processes page.
     pub terminate: Terminate = .Idle
+    /// What happened to the settings file, for the settings page.
+    pub settings_file: rv.settings.FileState = .Ready
+    /// A new window size that the main loop has not looked at yet.
+    pub resized: Option<ui.Size> = .None
 }
 
 /// How a terminate request ended. No error means that the system accepted it, which is not
@@ -35,6 +39,34 @@ pub fn Shared.start_terminate(mut app: Shared) -> Option<rv.core.ProcessId> {
         return .Some(id)
     }
     .None
+}
+
+/// What the app starts with: the loaded settings, their page and their chart range.
+pub fn Shared.start(from: rv.settings.Loaded) -> Shared {
+    Shared {
+        page: page_at(from.settings.page)
+        settings: from.settings
+        chart_minutes: from.settings.chart_minutes
+        settings_file: from.state
+    }
+}
+
+/// What to save: the settings in force and the page that is open.
+pub fn Shared.to_save(app: Shared) -> rv.settings.Settings {
+    rv.settings.Settings { page: page_index(app.page), ..app.settings }
+}
+
+/// The title bar and the borders that a window adds to its content, at most, in points.
+priv const FRAME_PT: f32 = 48.0
+
+/// Remembers the size of the window content. `area` is the usable part of its display. A
+/// window that fills it is maximised or full screen, and that size is not one to restore.
+/// A minimised window keeps reporting its old size, or one below the minimum.
+pub fn Shared.note_window(mut app: Shared, w: f32, h: f32, area: Option<ui.Rect>) {
+    if !(w >= MIN_W && h >= MIN_H) { return }
+    if area is .Some(a) && w + 1.0 >= a.w && h + FRAME_PT >= a.h { return }
+    app.settings.window_w = std.f32.round(w).to_u64()
+    app.settings.window_h = std.f32.round(h).to_u64()
 }
 
 /// Whether the dark palette is in use: `rv.widgets.palette(Shared.dark(app))`.

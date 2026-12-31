@@ -97,7 +97,7 @@ test "the theme toggles and the window stays at least 800 by 560" {
     let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
     let theme = ui.key("root").child("sidebar").child("theme").child(rv.widgets.ACTION)
     assert w.a11y.speak(theme).contains("Dark theme")
-    let spec = window_spec(false)
+    let spec = window_spec(app.shared)
     assert ui.app.theme_eq(spec.theme, .Light)
     match spec.kind {
         .Standard { min, .. } => match min {
@@ -261,4 +261,120 @@ test "the phase agrees with the reading for every variant" {
     rv.sampler.Store.apply(mut store, .Failed { metric: .Memory, error: .Denied }, 20 * second)
     assert rv.sampler.Store.phase(store, .Memory) is .Unavailable
     assert rv.sampler.Store.memory(store) is .Unavailable { .. }
+}
+
+const SETTINGS_FILE: str = "/cfg/app/settings.json"
+
+fn first_size(spec: ui.app.WindowSpec) -> ui.Size {
+    match spec.kind { .Standard { initial_size, .. } => initial_size, _ => ui.Size { w: 0.0, h: 0.0 } }
+}
+
+test "the app starts with the saved page, range, theme and size" {
+    let saved = rv.settings.Settings { theme: .Light, chart_minutes: 5, fast_ms: 2000, page: 3, window_w: 1200, window_h: 700, reduced_motion: true }
+    let app = Shared.start(rv.settings.Loaded { settings: saved, state: .Damaged })
+    assert app.page is .Disk
+    assert app.chart_minutes == 5
+    assert app.settings_file is .Damaged
+    assert !Shared.dark(app)
+    // Nothing changed yet, so there is nothing to save.
+    assert Shared.to_save(app) == saved
+    app.page = .Gpu
+    assert Shared.to_save(app).page == 5
+    let spec = window_spec(app)
+    assert spec.motion is .Reduced
+    assert first_size(spec) == ui.Size { w: 1200.0, h: 700.0 }
+    app.settings.window_w = 10
+    app.settings.window_h = 16384
+    assert first_size(window_spec(app)) == ui.Size { w: MIN_W, h: 16384.0 }
+}
+
+test "every page keeps its place in the settings file" {
+    for i in 0..9u64 {
+        let settings = rv.settings.validate(rv.settings.Settings { page: i })
+        let app = Shared.start(rv.settings.Loaded { settings, state: .Ready })
+        assert page_index(app.page) == i
+    }
+}
+
+test "only the size of a normal window is remembered" {
+    let app = Shared {}
+    let area = Option<ui.Rect>.Some(ui.Rect.new(0.0, 0.0, 1920.0, 1040.0))
+    Shared.note_window(mut app, 1100.0, 700.0, area)
+    assert app.settings.window_w == 1100 && app.settings.window_h == 700
+    // Maximised, full screen, minimised, not laid out yet, and a value that is not a number.
+    for (w, h) in [(1920.0f32, 1009.0f32), (1920.0, 1080.0), (0.0, 0.0), (160.0, 28.0), (1100.0, 0.0), (std.f32.NAN, 700.0)] {
+        Shared.note_window(mut app, w, h, area)
+        assert app.settings.window_w == 1100 && app.settings.window_h == 700
+    }
+    // Half of the screen is a size to keep, and so is any size when the display is unknown.
+    Shared.note_window(mut app, 960.0, 1009.0, area)
+    assert app.settings.window_w == 960 && app.settings.window_h == 1009
+    Shared.note_window(mut app, 1920.0, 1009.0, .None)
+    assert app.settings.window_w == 1920
+}
+
+test "a changed interval reaches the lanes and the store together" {
+    let s = State.new()
+    let fast_ms = std.sync.Atomic.new(1000u64)
+    let second = 1_000_000_000u64
+    rv.sampler.Store.apply(mut s.store, .Memory(rv.core.MemoryReading { total: 8, available: 4 }), 10 * second)
+    assert !follow_interval(mut s, fast_ms)
+    assert rv.sampler.History.len(rv.sampler.Store.memory_history(s.store)) == 1
+    s.shared.settings.fast_ms = 5000
+    assert follow_interval(mut s, fast_ms)
+    assert fast_ms.load(.Acquire) == 5000
+    assert rv.sampler.History.len(rv.sampler.Store.memory_history(s.store)) == 0
+    // Three intervals of 5 s, not of 1 s, make a value stale.
+    rv.sampler.Store.tick(mut s.store, 24 * second)
+    assert rv.sampler.Store.phase(s.store, .Memory) is .Ready
+    assert !follow_interval(mut s, fast_ms)
+}
+
+test "a change is saved after half a second, and at once when the app closes" {
+    provide { std.sys.MemFs } {
+        let ms = 1_000_000u64
+        let file = Option<str>.Some(SETTINGS_FILE)
+        let s = State.new()
+        let saver = rv.settings.Saver.new(s.shared.settings)
+        assert !keep_settings(mut s, mut saver, file, 5_000 * ms, false)
+        assert !keep_settings(mut s, mut saver, file, 5_000 * ms, true)
+        assert !std.sys.Fs.exists(SETTINGS_FILE)?
+        s.shared.settings.network_bits = true
+        assert !keep_settings(mut s, mut saver, file, 5_100 * ms, false)
+        assert !keep_settings(mut s, mut saver, file, 5_599 * ms, false)
+        assert !std.sys.Fs.exists(SETTINGS_FILE)?
+        assert !keep_settings(mut s, mut saver, file, 5_600 * ms, false)
+        assert rv.settings.load(SETTINGS_FILE).settings.network_bits
+        // Closing inside the 500 ms.
+        s.shared.page = .Memory
+        assert !keep_settings(mut s, mut saver, file, 5_700 * ms, false)
+        assert rv.settings.load(SETTINGS_FILE).settings.page == 0
+        assert !keep_settings(mut s, mut saver, file, 0, true)
+        assert rv.settings.load(SETTINGS_FILE).settings.page == 2
+        // Without a folder nothing is written and nothing fails.
+        s.shared.page = .Gpu
+        assert !keep_settings(mut s, mut saver, .None, 9_000 * ms, true)
+    }
+}
+
+test "a newer file survives a changed setting, and the page is told" {
+    provide { std.sys.MemFs } {
+        let newer = "{\"version\":7,\"theme\":\"dark\"}"
+        std.sys.Fs.make_dir_all("/cfg/app")?
+        std.sys.Fs.write(SETTINGS_FILE, std.bytes.of_str(newer))?
+        let s = State.new()
+        let saver = rv.settings.Saver.new(s.shared.settings)
+        s.shared.settings.theme = .Light
+        assert keep_settings(mut s, mut saver, .Some(SETTINGS_FILE), 0, true)
+        assert s.shared.settings_file is .Newer { .. }
+        assert std.sys.Fs.read_text(SETTINGS_FILE)? == newer
+    }
+}
+
+test "a resize waits for the main loop, which knows the display" {
+    let app = State.new()
+    let w = ui.Scene.new<Msg>(1000.0, 640.0)
+    ui.dispatch_with(mut w, mut app, .Resized(ui.Size { w: 1920.0, h: 1009.0 }), draw, on_harness)
+    assert app.shared.resized == .Some(ui.Size { w: 1920.0, h: 1009.0 })
+    assert app.shared.settings.window_w == 1000
 }

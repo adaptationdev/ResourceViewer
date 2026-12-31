@@ -1,0 +1,141 @@
+/// Where the settings file is, how it is read, and the rules for writing it.
+namespace rv.settings
+
+/// Why a write failed, for the notice in the page.
+@derive(Copy, Eq, Show)
+pub enum SaveError { ReadOnly, DiskFull, Os }
+
+/// The state of the settings file. The page explains every state except `Ready`.
+@derive(Copy, Eq, Show)
+pub enum FileState {
+    /// Read or written without trouble, or not there yet.
+    Ready
+    /// It was damaged and now has a `.bad` name. Settings are saved in a new file.
+    Damaged
+    /// It is damaged and could not be renamed, so nothing is written over it.
+    Stuck
+    /// A newer version wrote it. Nothing is written over it.
+    Newer { version: u64 }
+    /// It exists but cannot be read, so nothing is written over it.
+    Unreadable
+    /// The system names no folder for settings.
+    NoFolder
+    /// The last change could not be written.
+    SaveFailed { error: SaveError }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Loaded { pub settings: Settings, pub state: FileState }
+
+/// The settings file of this user, or `None` when the system names no folder for it.
+pub fn path() -> Option<str> needs { std.sys.Env } { path_for(std.os.target()) }
+
+/// Like `path`, with the rules of one operating system.
+pub fn path_for(os: std.os.Os) -> Option<str> needs { std.sys.Env } {
+    let flavor: std.path.PathFlavor = if os is .Windows { .Windows } else { .Posix }
+    let base = if os is .MacOs {
+        let home = std.sys.Env.var_non_empty("HOME")?
+        std.path.join_in(flavor, home, "Library/Application Support")
+    } else {
+        std.sys.config_dir_for(flavor)?
+    }
+    if !std.path.is_abs_in(flavor, base) { return .None }
+    let folder = std.path.join_in(flavor, base, if os is .Linux { "resource-viewer" } else { "ResourceViewer" })
+    .Some(std.path.join_in(flavor, folder, "settings.json"))
+}
+
+/// Reads the settings file. A missing one means defaults. A damaged one is renamed to `.bad`.
+/// Defaults are also used for a newer or unreadable one, which is left as it is.
+pub fn load(path: str) -> Loaded needs { std.sys.Fs } {
+    try {
+        let bytes = std.sys.Fs.read_regular_bounded(path, MAX_FILE)?
+        match decode(bytes.view_of()) {
+            .Valid { settings } => Loaded { settings, state: .Ready }
+            .Newer { version } => Loaded { settings: defaults(), state: .Newer { version } }
+            .Damaged => Loaded { settings: defaults(), state: if set_aside(path) { .Damaged } else { .Stuck } }
+        }
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => Loaded { settings: defaults(), state: .Ready }
+        std.sys.IoError { .. } => Loaded { settings: defaults(), state: .Unreadable }
+    }
+}
+
+/// Renames a damaged file to the first free name: `settings.json.bad`, then `.bad2`, and so
+/// on. A rename replaces what it lands on, so an earlier `.bad` must not be the target.
+priv fn set_aside(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        for i in 1..=MAX_BAD_FILES {
+            let to = if i == 1 { "${path}.bad" } else { "${path}.bad${i}" }
+            if !std.sys.Fs.exists(to)? {
+                std.sys.Fs.rename(path, to)?
+                return true
+            }
+        }
+        false
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn save_error(kind: std.sys.IoKind) -> SaveError {
+    match kind {
+        .Denied | .NotPermitted => .ReadOnly
+        .Other { code } => if code == std.os.ENOSPC { .DiskFull } else if code == std.os.EROFS { .ReadOnly } else { .Os }
+        _ => .Os
+    }
+}
+
+/// Fails when the file is there and may not be written. A rename would replace a read-only
+/// file without a word, and the user marked it so for a reason.
+priv fn ask_to_write(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return }
+    let fd = std.sys.Fs.open(path, .WriteOnly)?
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// Writes the settings through a temporary file in the same folder and a rename, so the old
+/// file stays whole if anything fails. It looks at the file first, because another version
+/// of the app may have written it since the start, and applies the same rules as `load`.
+pub fn save(path: str, s: Settings) -> FileState needs { std.sys.Fs } {
+    let found = load(path).state
+    if !(found is .Ready | .Damaged) { return found }
+    try {
+        let folder = std.path.parent_in(std.path.host_flavor(), path) ?? "."
+        std.sys.Fs.make_dir_all(folder)?
+        ask_to_write(path)?
+        std.sys.Fs.write_durable(path, encode(s), .Ordered)?
+        found
+    } catch { std.sys.IoError { kind, .. } => .SaveFailed { error: save_error(kind) } }
+}
+
+/// Decides when to write: only after a change, and only once the settings have stayed the
+/// same for `SAVE_DELAY_NS`. A write that failed is tried again after the next change.
+pub struct Saver {
+    priv saved: Settings
+    priv seen: Settings
+    priv changed_ns: u64 = 0
+    priv tried: bool = false
+}
+
+/// `loaded` is what the app started with, which needs no write.
+pub fn Saver.new(loaded: Settings) -> Saver { Saver { saved: loaded, seen: loaded } }
+
+/// Whether to write `now` at this moment. Call it on every turn of the main loop.
+pub fn Saver.due(mut s: Saver, now: Settings, now_ns: u64) -> bool {
+    if now != s.seen {
+        s.seen = now
+        s.changed_ns = now_ns
+        s.tried = false
+    }
+    if s.tried || s.seen == s.saved || now_ns < s.changed_ns.saturating_add(SAVE_DELAY_NS) { return false }
+    s.tried = true
+    true
+}
+
+/// Whether `now` still has to be written when the app closes.
+pub fn Saver.unsaved(s: Saver, now: Settings) -> bool { now != s.saved }
+
+/// Records the result of writing `now` and returns the state to show. The notice about a
+/// damaged file stays until the app closes, because the first save would hide it at once.
+pub fn Saver.finish(mut s: Saver, now: Settings, before: FileState, result: FileState) -> FileState {
+    if result is .Ready | .Damaged { s.saved = now }
+    if result is .Ready && before is .Damaged { before } else { result }
+}

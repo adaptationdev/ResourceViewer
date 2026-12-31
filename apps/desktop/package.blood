@@ -5,7 +5,8 @@ Package {
     version: "0.1.0"
     entry: "rv.desktop.main"
     windows: Windows { icon: "assets/icon.ico", product: "Resource Viewer", description: "Resource Viewer" }
-    caps: [.Fs, .Stdio, .Scheduler, .Clock]
+    // .Env: only to find the folder of the settings file (APPDATA, XDG_CONFIG_HOME, HOME).
+    caps: [.Fs, .Stdio, .Scheduler, .Clock, .Env]
     deps: [
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }

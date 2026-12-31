@@ -668,3 +668,131 @@ test "a full channel drops the new reading" {
         std.sync.Channel.release(move ch)
     }
 }
+
+@derive(Copy)
+struct Seen { cpu: u64 = 0, memory: u64 = 0, procs: u64 = 0, gpus: u64 = 0 }
+
+/// Counts updates for `for_ns`, or until `cpus` CPU readings have arrived in total.
+fn watch(ch: std.sync.Channel<rv.core.Update>, mut seen: Seen, cpus: u64, for_ns: u64) {
+    let started = std.perf.now_ns()
+    while seen.cpu < cpus && std.perf.now_ns().saturating_sub(started) < for_ns {
+        let got = ch.recv_timeout(5_000_000)
+        match move got {
+            .Ok(item) => match item {
+                .Cpu(_) => seen.cpu += 1
+                .Memory(_) => seen.memory += 1
+                .Processes(_) => seen.procs += 1
+                .Failed { metric: .Gpus, .. } => seen.gpus += 1
+                _ => ()
+            }
+            .Err(.Timeout) => ()
+            .Err(.Closed) => return
+        }
+    }
+}
+
+@timeout(ms: 6000)
+test "a new interval reaches the fast lane within 200 ms, in the middle of a long wait" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, QuietCpu, QuietMemory, QuietDisk, QuietNet, QuietProcesses, UnsupportedGpus, QuietVolumes, QuietSensors } {
+        let ch = std.sync.Channel.new<rv.core.Update>(256)
+        let stop = std.sync.Atomic.new(false)
+        let fast = std.sync.Atomic.new(5_000u64)
+        scope {
+            let lanes = fork {
+                let out = ch.sink()
+                run_lanes_live(cfg_ms(1, 60_000, 60_000), fast, move out, stop)
+            }
+            let seen = Seen {}
+            watch(ch, mut seen, 99, 700_000_000)
+            // The live value counts, not the one in the config.
+            assert seen.cpu == 1
+            // The first sample is over 500 ms old, so the next one is due at once.
+            let changed = std.perf.now_ns()
+            fast.store(500, .Release)
+            watch(ch, mut seen, 2, 1_000_000_000)
+            assert seen.cpu == 2
+            assert std.perf.now_ns().saturating_sub(changed) < 260_000_000
+            // A longer interval holds the lane back just as fast.
+            fast.store(5_000, .Release)
+            watch(ch, mut seen, 99, 900_000_000)
+            stop.store(true, .Release)
+            std.tasks.Task.join_ok(move lanes)
+            assert seen.cpu == 2
+            assert seen.memory == 2
+            // The other lanes did not move, and what is not supported is not asked again early.
+            assert seen.procs == 1
+            assert seen.gpus == 1
+        }
+        std.sync.Channel.release(move ch)
+    }
+}
+
+fn cpu_update(busy: u64, total: u64, at_ns: u64) -> rv.core.Update {
+    .Cpu(rv.core.CpuReading { taken_ns: at_ns, cores: [rv.core.CoreTicks { busy, total }] })
+}
+
+fn net_update(rx_bytes: u64, taken_ns: u64) -> rv.core.Update {
+    .Net(rv.core.NetReading { taken_ns, interfaces: [rv.core.NetCounters { name: "nic-a", rx_bytes, tx_bytes: rx_bytes }] })
+}
+
+test "a new fast interval starts the fast histories again and keeps the rest" {
+    let second = 1_000_000_000u64
+    let s = Store.new()
+    let id = rv.core.ProcessId { pid: 7, start_us: 100 }
+    for i in 1..6u64 {
+        let at = i * second
+        Store.apply(mut s, cpu_update(i * 10, i * 100, at), at)
+        Store.apply(mut s, .Memory(rv.core.MemoryReading { total: 100, available: 40 }), at)
+        Store.apply(mut s, disk_update("disk-a", i * 100, i * 100, at), at)
+        Store.apply(mut s, net_update(i * 100, at), at)
+        Store.apply(mut s, .Processes(rv.core.ProcessReading {
+            taken_ns: at, processes: [rv.core.Process { id, name: "proc-a", cpu_ns: .Some(i * 1_000) }],
+        }), at)
+    }
+    let none = History.with_capacity(0)
+    // The same interval is no change.
+    Store.set_config(mut s, Config {})
+    assert History.len(Store.memory_history(s)) == 5
+    Store.set_config(mut s, cfg_ms(500, 2000, 10000))
+    assert History.len(Store.cpu_history(s)) == 0
+    assert History.len(Store.core_history(s, 0) ?? none) == 0
+    assert History.len(Store.memory_history(s)) == 0
+    assert History.len(Store.disk_read_history(s, "disk-a") ?? none) == 0
+    assert History.len(Store.disk_write_history(s, "disk-a") ?? none) == 0
+    assert History.len(Store.net_rx_history(s, "nic-a") ?? none) == 0
+    assert History.len(Store.net_tx_history(s, "nic-a") ?? none) == 0
+    assert History.len(Store.process_cpu_history(s, id) ?? none) == 4
+    // The value on screen does not go back to loading.
+    assert Store.phase(s, .Cpu) is .Ready
+    assert Store.core_count(s) == 1
+    // The first new sample is only a baseline: no rate, and no gap, over the change.
+    for i in 1..3u64 {
+        let at = 5 * second + i * second / 2
+        Store.apply(mut s, cpu_update(50 + i * 25, 500 + i * 50, at), at)
+        Store.apply(mut s, disk_update("disk-a", 500 + i * 100, 0, at), at)
+        Store.apply(mut s, net_update(500 + i * 100, at), at)
+    }
+    assert History.downsample(Store.cpu_history(s), 9) == [Option<f32>.Some(0.5)]
+    assert History.downsample(Store.disk_read_history(s, "disk-a") ?? none, 9) == [Option<f32>.Some(200.0)]
+    assert History.downsample(Store.net_rx_history(s, "nic-a") ?? none, 9) == [Option<f32>.Some(200.0)]
+}
+
+test "ten minutes fit at every interval the settings offer" {
+    let expected = [(500u64, 1200u64), (1000, 600), (2000, 600), (5000, 600), (0, 1200)]
+    for (fast_ms, cap) in expected {
+        assert fast_cap(cfg_ms(fast_ms, 2000, 10000)) == cap
+        // Both ways to reach an interval: from the start, and by a change.
+        let fresh = Store.with_config(cfg_ms(fast_ms, 2000, 10000))
+        let changed = Store.with_config(cfg_ms(777, 2000, 10000))
+        Store.set_config(mut changed, cfg_ms(fast_ms, 2000, 10000))
+        for i in 0..1300u64 {
+            let at = (i + 1) * std.num.max<u64>(fast_ms, 1) * 1_000_000
+            Store.apply(mut fresh, .Memory(rv.core.MemoryReading { total: 100, available: 40 }), at)
+            Store.apply(mut changed, net_update(i, at), at)
+            Store.apply(mut changed, cpu_update(i, i * 2, at), at)
+        }
+        assert History.len(Store.memory_history(fresh)) == cap
+        assert History.len(Store.net_rx_history(changed, "nic-a") ?? History.with_capacity(0)) == cap
+        assert History.len(Store.core_history(changed, 0) ?? History.with_capacity(0)) == cap
+    }
+}

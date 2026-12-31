@@ -13,12 +13,41 @@ fn draw_window(_id: ui.app.Main, s: State, mut v: ui.View<Msg>) {
 }
 
 fn shell(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
-    sh.window_with(ui.app.MAIN, "Resource Viewer", window_spec(Shared.dark(s.shared)))
+    sh.window_with(ui.app.MAIN, "Resource Viewer", window_spec(s.shared))
+    sh.on_change { info => Msg.Resized(ui.Size { w: info.w, h: info.h }) }
+}
+
+/// The usable part of the display that holds the window, without the taskbar or the dock.
+fn display_area(window: u64) -> Option<ui.Rect> needs { ui.WindowHost } {
+    let slot: [ui.DisplayMetrics; 1] = [ui.DisplayMetrics.zero()]
+    if window == 0 || ui.WindowHost.window_display(window, mut slot) != 1 { return .None }
+    .Some(slot[0].visible_rect())
+}
+
+/// Gives a changed interval to the running lanes and to the store. Returns whether it changed.
+fn follow_interval(mut s: State, fast_ms: std.sync.Atomic<u64>) -> bool {
+    let wanted = s.shared.settings.fast_ms
+    if fast_ms.load(.Acquire) == wanted { return false }
+    rv.sampler.Store.set_config(mut s.store, rv.sampler.Config { fast_ms: wanted })
+    fast_ms.store(wanted, .Release)
+    true
+}
+
+/// Saves the settings once they have been still for a moment, or at once when `closing`.
+/// Returns whether the page has something new to say about the file.
+fn keep_settings(mut s: State, mut saver: rv.settings.Saver, file: Option<str>, now_ns: u64, closing: bool) -> bool needs { std.sys.Fs } {
+    let .Some(path) = file else { return false }
+    let now = Shared.to_save(s.shared)
+    let due = if closing { rv.settings.Saver.unsaved(saver, now) } else { rv.settings.Saver.due(mut saver, now, now_ns) }
+    if !due { return false }
+    let before = s.shared.settings_file
+    s.shared.settings_file = rv.settings.Saver.finish(mut saver, now, before, rv.settings.save(path, now))
+    s.shared.settings_file != before
 }
 
 pub fn main() -> u8 {
     provide {
-        ui.WindowHost, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.tasks.PoolTasks,
+        ui.WindowHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live, std.tasks.PoolTasks,
         rv.cpu.Live, rv.memory.Live, rv.disk.Live, rv.disk.volumes.Live,
         rv.network.Live, rv.processes.Live, rv.processes.control.Live, rv.gpu.Live, rv.sensors.Live,
     } {
@@ -37,11 +66,21 @@ pub fn main() -> u8 {
         let asks = std.sync.Channel.new<rv.core.ProcessId>(1)
         let answers = std.sync.Channel.new<Terminated>(1)
         let stop = std.sync.Atomic.new(false)
+        let file = rv.settings.path()
+        let loaded = match file {
+            .Some(path) => rv.settings.load(path)
+            .None => rv.settings.Loaded { settings: rv.settings.defaults(), state: .NoFolder }
+        }
+        let lanes = rv.sampler.Config { fast_ms: loaded.settings.fast_ms }
+        let fast_ms = std.sync.Atomic.new(lanes.fast_ms)
+        let saver = rv.settings.Saver.new(loaded.settings)
         let s = State.new()
+        s.shared = Shared.start(loaded)
+        s.store = rv.sampler.Store.with_config(lanes)
         scope {
             let task = fork {
                 let sink = ch.sink()
-                rv.sampler.run_lanes(rv.sampler.Config {}, move sink, stop)
+                rv.sampler.run_lanes_live(lanes, fast_ms, move sink, stop)
             }
             let terminator = fork { views.processes.terminate_lane(asks, answers) }
             while r.next(mut s, shell, draw_window, on) {
@@ -65,11 +104,19 @@ pub fn main() -> u8 {
                         .Err(_) => break,
                     }
                 }
+                // After the drain, so readings from the old interval stay in the old histories.
+                if follow_interval(mut s, fast_ms) { changed = true }
+                if s.shared.resized is .Some(size) {
+                    s.shared.resized = .None
+                    Shared.note_window(mut s.shared, size.w, size.h, display_area(r.window_handle(ui.app.MAIN)))
+                }
+                if keep_settings(mut s, mut saver, file, now_ns, false) { changed = true }
                 if changed { r.invalidate(ui.app.MAIN) }
             }
             r.close()
             stop.store(true, .Release)
             asks.close()
+            let _ = keep_settings(mut s, mut saver, file, 0, true)
             std.tasks.Task.join_ok(move task)
             std.tasks.Task.join_ok(move terminator)
         }

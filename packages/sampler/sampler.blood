@@ -5,6 +5,10 @@ namespace rv.sampler
 pub const UPDATE_CHANNEL_CAP: u64 = 64
 
 const HISTORY_CAP: u64 = 600
+/// The longest range a chart shows. The fast lane keeps this much at every interval.
+const HISTORY_MS: u64 = 600_000
+/// Enough for `HISTORY_MS` at 500 ms, the shortest interval the settings offer.
+const MAX_FAST_CAP: u64 = 1200
 const SLICE_NS: u64 = 200_000_000
 const UNSUPPORTED_NS: u64 = 60_000_000_000
 const VANISH_NS: u64 = 600_000_000_000
@@ -78,6 +82,9 @@ pub fn History.last(h: History) -> Option<f32> {
     if h.count == 0 { return .None }
     History.point_at(h, h.count - 1)
 }
+
+/// Drops every point and makes room for `capacity` new ones.
+fn History.restart(mut h: History, capacity: u64) { h = History.with_capacity(capacity) }
 
 fn History.point_at(h: History, i: u64) -> Option<f32> {
     let idx = h.start + i
@@ -248,8 +255,17 @@ fn metric_interval_ns(cfg: Config, metric: rv.core.Metric) -> u64 {
         .Processes | .Gpus => cfg.medium_ms
         .Volumes | .Sensors => cfg.slow_ms
     }
-    let ms = if ms == 0 { MIN_INTERVAL_MS } else { ms }
-    ms.saturating_mul(1_000_000)
+    interval_ns_of(ms)
+}
+
+fn interval_ns_of(ms: u64) -> u64 { std.num.max<u64>(ms, MIN_INTERVAL_MS).saturating_mul(1_000_000) }
+
+fn interval_of(ms: std.sync.Atomic<u64>) -> u64 { interval_ns_of(ms.load(.Acquire)) }
+
+/// Points kept for CPU, memory, disk and network: ten minutes at the fast interval, and never
+/// fewer than the other lanes keep.
+fn fast_cap(cfg: Config) -> u64 {
+    std.num.clamp<u64>(HISTORY_MS / std.num.max<u64>(cfg.fast_ms, 1), HISTORY_CAP, MAX_FAST_CAP)
 }
 
 fn stale_after_ns(cfg: Config, metric: rv.core.Metric) -> u64 {
@@ -345,8 +361,8 @@ struct GaugeHist {
     have_prev: bool
 }
 
-fn GaugeHist.new() -> GaugeHist {
-    GaugeHist { history: History.with_capacity(HISTORY_CAP), prev_ns: 0, have_prev: false }
+fn GaugeHist.new(cap: u64) -> GaugeHist {
+    GaugeHist { history: History.with_capacity(cap), prev_ns: 0, have_prev: false }
 }
 
 fn GaugeHist.note(mut g: GaugeHist, next_ns: u64, interval_ns: u64, point: Option<f32>) {
@@ -370,9 +386,9 @@ struct CoreSeries {
     generation: u64
 }
 
-fn CoreSeries.new() -> CoreSeries {
+fn CoreSeries.new(cap: u64) -> CoreSeries {
     CoreSeries {
-        history: History.with_capacity(HISTORY_CAP),
+        history: History.with_capacity(cap),
         prev: rv.core.CoreTicks {},
         prev_ns: 0,
         have_prev: false,
@@ -408,11 +424,11 @@ struct DiskSeries {
     generation: u64
 }
 
-fn DiskSeries.new(move name: str, now_ns: u64, generation: u64) -> DiskSeries {
+fn DiskSeries.new(move name: str, now_ns: u64, generation: u64, cap: u64) -> DiskSeries {
     DiskSeries {
         name: move name,
-        read_h: History.with_capacity(HISTORY_CAP),
-        write_h: History.with_capacity(HISTORY_CAP),
+        read_h: History.with_capacity(cap),
+        write_h: History.with_capacity(cap),
         prev_read: 0,
         prev_write: 0,
         prev_ns: 0,
@@ -454,11 +470,11 @@ struct NetSeries {
     generation: u64
 }
 
-fn NetSeries.new(move name: str, now_ns: u64, generation: u64) -> NetSeries {
+fn NetSeries.new(move name: str, now_ns: u64, generation: u64, cap: u64) -> NetSeries {
     NetSeries {
         name: move name,
-        rx_h: History.with_capacity(HISTORY_CAP),
-        tx_h: History.with_capacity(HISTORY_CAP),
+        rx_h: History.with_capacity(cap),
+        tx_h: History.with_capacity(cap),
         prev_rx: 0,
         prev_tx: 0,
         prev_ns: 0,
@@ -677,21 +693,46 @@ pub fn Store.with_config(cfg: Config) -> Store {
         processes: .Empty,
         gpus: .Empty,
         sensors: .Empty,
-        cpu_total: CoreSeries.new(),
+        cpu_total: CoreSeries.new(fast_cap(cfg)),
         cores: [],
-        memory_h: GaugeHist.new(),
+        memory_h: GaugeHist.new(fast_cap(cfg)),
         disks: [],
         nets: [],
         procs: [],
         gpu_h: [],
         volumes_h: [],
         temps: [],
-        battery_h: GaugeHist.new(),
+        battery_h: GaugeHist.new(HISTORY_CAP),
     }
 }
 
-/// Replaces the intervals used for gaps and staleness. History is kept.
-pub fn Store.set_config(mut s: Store, cfg: Config) { s.cfg = cfg }
+/// Replaces the intervals used for gaps, staleness and capacity. A new fast interval starts the
+/// histories of CPU, memory, disk and network again: points carry no time, so old and new
+/// ones would share a wrong time axis. The latest readings and the other histories are kept.
+pub fn Store.set_config(mut s: Store, cfg: Config) {
+    let restart = cfg.fast_ms != s.cfg.fast_ms
+    s.cfg = cfg
+    if !restart { return }
+    let cap = fast_cap(cfg)
+    History.restart(mut s.cpu_total.history, cap)
+    s.cpu_total.have_prev = false
+    for core in mut s.cores {
+        History.restart(mut core.history, cap)
+        core.have_prev = false
+    }
+    History.restart(mut s.memory_h.history, cap)
+    s.memory_h.have_prev = false
+    for d in mut s.disks {
+        History.restart(mut d.read_h, cap)
+        History.restart(mut d.write_h, cap)
+        d.have_prev = false
+    }
+    for n in mut s.nets {
+        History.restart(mut n.rx_h, cap)
+        History.restart(mut n.tx_h, cap)
+        n.have_prev = false
+    }
+}
 
 /// Moves the store's idea of "now" so a quiet metric can become stale between samples.
 pub fn Store.tick(mut s: Store, now_ns: u64) {
@@ -765,7 +806,7 @@ fn apply_cpu(mut s: Store, move reading: rv.core.CpuReading, now_ns: u64) {
     let n = reading.cores.len()
     for i in 0..n {
         while s.cores.len() <= i {
-            let created = CoreSeries.new()
+            let created = CoreSeries.new(fast_cap(s.cfg))
             s.cores.push(move created)
         }
         s.cores[i].generation = gen
@@ -808,7 +849,7 @@ fn apply_disk(mut s: Store, move reading: rv.core.DiskReading, now_ns: u64) {
             }
         }
         if !found {
-            let d = DiskSeries.new(device.name.clone(), now_ns, gen)
+            let d = DiskSeries.new(device.name.clone(), now_ns, gen, fast_cap(s.cfg))
             DiskSeries.note(mut d, device.read_bytes, device.write_bytes, taken, interval)
             s.disks.push(move d)
         }
@@ -854,7 +895,7 @@ fn apply_net(mut s: Store, move reading: rv.core.NetReading, now_ns: u64) {
             }
         }
         if !found {
-            let n = NetSeries.new(iface.name.clone(), now_ns, gen)
+            let n = NetSeries.new(iface.name.clone(), now_ns, gen, fast_cap(s.cfg))
             NetSeries.note(mut n, iface.rx_bytes, iface.tx_bytes, taken, interval)
             s.nets.push(move n)
         }
@@ -1269,17 +1310,28 @@ fn sample_sensors(out: std.sync.Sink<rv.core.Update>) -> Option<rv.core.CollectE
     }}
 }
 
+/// Samples at once, then every `interval_ms`, which is read on every wake: a change takes
+/// effect within one sleep slice, counted from the last sample. The long wait after
+/// `.Unsupported` does not depend on the interval.
 @inline
 fn metric_loop(
-    interval_ns: u64,
+    interval_ms: std.sync.Atomic<u64>,
     pause: std.sync.Atomic<bool>,
     stop: std.sync.Atomic<bool>,
     mut deadline: u64,
     read: () -> Option<rv.core.CollectError> from { read },
 ) -> () needs { std.tasks.Tasks, std.sys.Clock } {
+    let interval_ns = interval_of(interval_ms)
+    let sampled_ns = deadline
+    let backed_off = false
     while !stop.load(.Acquire) {
         let paused = pause.load(.Acquire)
         let now = std.sys.Clock.now()
+        let wanted = interval_of(interval_ms)
+        if wanted != interval_ns {
+            interval_ns = wanted
+            if !backed_off { deadline = sampled_ns.saturating_add(wanted) }
+        }
         let wait = wake_ns(now, deadline, paused)
         if wait > 0 {
             if !sleep_slice(wait) { return }
@@ -1288,50 +1340,52 @@ fn metric_loop(
         let err = read()
         let finished = std.sys.Clock.now()
         deadline = schedule_next(deadline, finished, interval_ns, err)
+        sampled_ns = finished
+        backed_off = err is .Some(.Unsupported)
     }
 }
 
-fn cpu_lane(interval_ns: u64, pause: std.sync.Atomic<bool>, stop: std.sync.Atomic<bool>, out: std.sync.Sink<rv.core.Update>) needs { std.tasks.Tasks, std.sys.Clock, rv.core.Cpu } {
+fn cpu_lane(interval_ms: std.sync.Atomic<u64>, pause: std.sync.Atomic<bool>, stop: std.sync.Atomic<bool>, out: std.sync.Sink<rv.core.Update>) needs { std.tasks.Tasks, std.sys.Clock, rv.core.Cpu } {
     let deadline = std.sys.Clock.now()
-    metric_loop(interval_ns, pause, stop, mut deadline, { => sample_cpu(out) })
+    metric_loop(interval_ms, pause, stop, mut deadline, { => sample_cpu(out) })
 }
 
-fn memory_lane(interval_ns: u64, pause: std.sync.Atomic<bool>, stop: std.sync.Atomic<bool>, out: std.sync.Sink<rv.core.Update>) needs { std.tasks.Tasks, std.sys.Clock, rv.core.Memory } {
+fn memory_lane(interval_ms: std.sync.Atomic<u64>, pause: std.sync.Atomic<bool>, stop: std.sync.Atomic<bool>, out: std.sync.Sink<rv.core.Update>) needs { std.tasks.Tasks, std.sys.Clock, rv.core.Memory } {
     let deadline = std.sys.Clock.now()
-    metric_loop(interval_ns, pause, stop, mut deadline, { => sample_memory(out) })
+    metric_loop(interval_ms, pause, stop, mut deadline, { => sample_memory(out) })
 }
 
-fn disk_lane(interval_ns: u64, pause: std.sync.Atomic<bool>, stop: std.sync.Atomic<bool>, out: std.sync.Sink<rv.core.Update>) needs { std.tasks.Tasks, std.sys.Clock, rv.core.Disk } {
+fn disk_lane(interval_ms: std.sync.Atomic<u64>, pause: std.sync.Atomic<bool>, stop: std.sync.Atomic<bool>, out: std.sync.Sink<rv.core.Update>) needs { std.tasks.Tasks, std.sys.Clock, rv.core.Disk } {
     let deadline = std.sys.Clock.now()
-    metric_loop(interval_ns, pause, stop, mut deadline, { => sample_disk(out) })
+    metric_loop(interval_ms, pause, stop, mut deadline, { => sample_disk(out) })
 }
 
-fn net_lane(interval_ns: u64, pause: std.sync.Atomic<bool>, stop: std.sync.Atomic<bool>, out: std.sync.Sink<rv.core.Update>) needs { std.tasks.Tasks, std.sys.Clock, rv.core.Net } {
+fn net_lane(interval_ms: std.sync.Atomic<u64>, pause: std.sync.Atomic<bool>, stop: std.sync.Atomic<bool>, out: std.sync.Sink<rv.core.Update>) needs { std.tasks.Tasks, std.sys.Clock, rv.core.Net } {
     let deadline = std.sys.Clock.now()
-    metric_loop(interval_ns, pause, stop, mut deadline, { => sample_net(out) })
+    metric_loop(interval_ms, pause, stop, mut deadline, { => sample_net(out) })
 }
 
-fn process_lane(interval_ns: u64, pause: std.sync.Atomic<bool>, stop: std.sync.Atomic<bool>, out: std.sync.Sink<rv.core.Update>) needs { std.tasks.Tasks, std.sys.Clock, rv.core.Processes } {
+fn process_lane(interval_ms: std.sync.Atomic<u64>, pause: std.sync.Atomic<bool>, stop: std.sync.Atomic<bool>, out: std.sync.Sink<rv.core.Update>) needs { std.tasks.Tasks, std.sys.Clock, rv.core.Processes } {
     let deadline = std.sys.Clock.now()
-    metric_loop(interval_ns, pause, stop, mut deadline, { => sample_processes(out) })
+    metric_loop(interval_ms, pause, stop, mut deadline, { => sample_processes(out) })
 }
 
-fn gpu_lane(interval_ns: u64, pause: std.sync.Atomic<bool>, stop: std.sync.Atomic<bool>, out: std.sync.Sink<rv.core.Update>) needs { std.tasks.Tasks, std.sys.Clock, rv.core.Gpus } {
+fn gpu_lane(interval_ms: std.sync.Atomic<u64>, pause: std.sync.Atomic<bool>, stop: std.sync.Atomic<bool>, out: std.sync.Sink<rv.core.Update>) needs { std.tasks.Tasks, std.sys.Clock, rv.core.Gpus } {
     let deadline = std.sys.Clock.now()
-    metric_loop(interval_ns, pause, stop, mut deadline, { => sample_gpus(out) })
+    metric_loop(interval_ms, pause, stop, mut deadline, { => sample_gpus(out) })
 }
 
-fn volume_lane(interval_ns: u64, pause: std.sync.Atomic<bool>, stop: std.sync.Atomic<bool>, out: std.sync.Sink<rv.core.Update>) needs { std.tasks.Tasks, std.sys.Clock, rv.core.Volumes } {
+fn volume_lane(interval_ms: std.sync.Atomic<u64>, pause: std.sync.Atomic<bool>, stop: std.sync.Atomic<bool>, out: std.sync.Sink<rv.core.Update>) needs { std.tasks.Tasks, std.sys.Clock, rv.core.Volumes } {
     let deadline = std.sys.Clock.now()
-    metric_loop(interval_ns, pause, stop, mut deadline, { => sample_volumes(out) })
+    metric_loop(interval_ms, pause, stop, mut deadline, { => sample_volumes(out) })
 }
 
-fn sensor_lane(interval_ns: u64, pause: std.sync.Atomic<bool>, stop: std.sync.Atomic<bool>, out: std.sync.Sink<rv.core.Update>) needs { std.tasks.Tasks, std.sys.Clock, rv.core.Sensors } {
+fn sensor_lane(interval_ms: std.sync.Atomic<u64>, pause: std.sync.Atomic<bool>, stop: std.sync.Atomic<bool>, out: std.sync.Sink<rv.core.Update>) needs { std.tasks.Tasks, std.sys.Clock, rv.core.Sensors } {
     let deadline = std.sys.Clock.now()
-    metric_loop(interval_ns, pause, stop, mut deadline, { => sample_sensors(out) })
+    metric_loop(interval_ms, pause, stop, mut deadline, { => sample_sensors(out) })
 }
 
-fn start_lanes(cfg: Config, pause: std.sync.Atomic<bool>, stop: std.sync.Atomic<bool>, move out: std.sync.Sink<rv.core.Update>) needs {
+fn start_lanes(cfg: Config, fast: std.sync.Atomic<u64>, pause: std.sync.Atomic<bool>, stop: std.sync.Atomic<bool>, move out: std.sync.Sink<rv.core.Update>) needs {
     std.tasks.Tasks
     std.sys.Clock
     rv.core.Cpu
@@ -1355,9 +1409,8 @@ fn start_lanes(cfg: Config, pause: std.sync.Atomic<bool>, stop: std.sync.Atomic<
     let gpu_tx = std.sync.Sink.share(out)
     let vol_tx = std.sync.Sink.share(out)
     let sensor_tx = std.sync.Sink.share(out)
-    let fast = metric_interval_ns(cfg, .Cpu)
-    let medium = metric_interval_ns(cfg, .Processes)
-    let slow = metric_interval_ns(cfg, .Volumes)
+    let medium = std.sync.Atomic.new(cfg.medium_ms)
+    let slow = std.sync.Atomic.new(cfg.slow_ms)
     scope {
         let cpu = fork { cpu_lane(fast, pause, stop, cpu_tx) }
         let memory = fork { memory_lane(fast, pause, stop, mem_tx) }
@@ -1402,8 +1455,27 @@ pub fn run_lanes(cfg: Config, move out: std.sync.Sink<rv.core.Update>, stop: std
     rv.core.Gpus
     rv.core.Sensors
 } {
+    let fast = std.sync.Atomic.new(cfg.fast_ms)
+    run_lanes_live(cfg, fast, move out, stop)
+}
+
+/// Same lanes as `run_lanes`, but the fast lane follows `fast_ms`, in milliseconds, instead of
+/// `cfg.fast_ms`. A change takes effect within 200 ms, also in the middle of a wait. Give the
+/// store the same value with `Store.set_config`.
+pub fn run_lanes_live(cfg: Config, fast_ms: std.sync.Atomic<u64>, move out: std.sync.Sink<rv.core.Update>, stop: std.sync.Atomic<bool>) needs {
+    std.tasks.Tasks
+    std.sys.Clock
+    rv.core.Cpu
+    rv.core.Memory
+    rv.core.Disk
+    rv.core.Volumes
+    rv.core.Net
+    rv.core.Processes
+    rv.core.Gpus
+    rv.core.Sensors
+} {
     let pause = std.sync.Atomic.new(cfg.paused)
-    start_lanes(cfg, pause, stop, move out)
+    start_lanes(cfg, fast_ms, pause, stop, move out)
 }
 
 /// Same lanes as `run_lanes`, but `pause` is read on every wake. A resume after
@@ -1420,5 +1492,6 @@ pub fn run_lanes_pausable(cfg: Config, pause: std.sync.Atomic<bool>, move out: s
     rv.core.Gpus
     rv.core.Sensors
 } {
-    start_lanes(cfg, pause, stop, move out)
+    let fast = std.sync.Atomic.new(cfg.fast_ms)
+    start_lanes(cfg, fast, pause, stop, move out)
 }

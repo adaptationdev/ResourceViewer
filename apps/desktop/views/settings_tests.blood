@@ -1,0 +1,127 @@
+namespace rv.desktop.views.settings
+
+fn on_harness(mut s: rv.desktop.State, move msg: rv.desktop.Msg, move cmds: ui.Cmds<rv.desktop.Msg>) -> ui.Cmds<rv.desktop.Msg> {
+    rv.desktop.on(mut s, move msg, mut cmds)
+    cmds
+}
+
+fn page_id() -> ui.Id { ui.key("root").child("content").child("settings").child("settings") }
+
+fn option_id(group: str, i: u64) -> ui.Id {
+    page_id().child(group).child("choices").child("choice${i}").child(rv.widgets.ACTION)
+}
+
+fn open_page() -> rv.desktop.State {
+    let app = rv.desktop.State.new()
+    app.shared.page = .Settings
+    app
+}
+
+test "every choice says its group, its value and whether it is chosen" {
+    let app = open_page()
+    let w = ui.Scene.new<rv.desktop.Msg>(1000.0, 640.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, rv.desktop.draw)
+    assert w.a11y.speak(option_id("interval", 0)) == "500 ms, radio button, Sampling interval"
+    assert w.a11y.speak(option_id("interval", 1)) == "1 s, radio button, Sampling interval, checked"
+    assert w.a11y.speak(option_id("theme", 0)) == "Dark, radio button, Theme, checked"
+    assert w.a11y.speak(option_id("range", 2)) == "10 min, radio button, Chart range"
+    assert w.a11y.speak(option_id("network", 0)) == "Bytes, radio button, Network units, checked"
+    assert w.a11y.speak(option_id("motion", 0)) == "Off, radio button, Reduced motion, checked"
+    assert w.a11y.speak(page_id().child("interval").child("words").child("help")).contains("starts their charts again")
+}
+
+test "the keyboard reaches every setting and changes it" {
+    let app = open_page()
+    let w = ui.Scene.new<rv.desktop.Msg>(800.0, 560.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, rv.desktop.draw)
+    let order = [
+        option_id("theme", 0), option_id("theme", 1),
+        option_id("interval", 0), option_id("interval", 1), option_id("interval", 2), option_id("interval", 3),
+        option_id("range", 0), option_id("range", 1), option_id("range", 2),
+        option_id("network", 0), option_id("network", 1),
+        option_id("motion", 0), option_id("motion", 1),
+    ]
+    // Nine pages and the sidebar switch come first.
+    for _ in 0..10u64 { w.input_with(mut app, .Key { key: .Tab }, rv.desktop.draw, on_harness) }
+    for id in order {
+        w.input_with(mut app, .Key { key: .Tab }, rv.desktop.draw, on_harness)
+        assert w.focused() == id
+        assert w.focus_visible()
+        w.input_with(mut app, .Key { key: .Space }, rv.desktop.draw, on_harness)
+    }
+    // Each group ends on its last option, the one pressed last.
+    assert app.shared.settings == rv.settings.Settings {
+        theme: .Light, fast_ms: 5000, chart_minutes: 10, network_bits: true, reduced_motion: true,
+    }
+    assert app.shared.chart_minutes == 10
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, rv.desktop.draw)
+    assert w.a11y.speak(option_id("interval", 3)).contains("checked")
+    assert !w.a11y.speak(option_id("interval", 1)).contains("checked")
+}
+
+test "the page and the sidebar switch agree about the theme" {
+    let app = open_page()
+    let w = ui.Scene.new<rv.desktop.Msg>(1000.0, 640.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, rv.desktop.draw)
+    let side = ui.key("root").child("sidebar").child("theme").child(rv.widgets.ACTION)
+    assert w.a11y.speak(side).contains("checked")
+    ui.dispatch_with(mut w, mut app, .Settings(.Theme(.Light)), rv.desktop.draw, on_harness)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, rv.desktop.draw)
+    assert !w.a11y.speak(side).contains("checked")
+    assert w.a11y.speak(option_id("theme", 1)).contains("checked")
+    ui.dispatch_with(mut w, mut app, .ToggleTheme, rv.desktop.draw, on_harness)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, rv.desktop.draw)
+    assert w.a11y.speak(side).contains("checked")
+    assert w.a11y.speak(option_id("theme", 0)).contains("checked")
+    assert !w.a11y.speak(option_id("theme", 1)).contains("checked")
+}
+
+test "trouble with the file is explained in words" {
+    let cases: [(rv.settings.FileState, str, str); 6] = [
+        (.Damaged, "Settings were reset", ".bad"),
+        (.Stuck, "not saved", "damaged"),
+        (.Newer { version: 2 }, "not saved", "newer version"),
+        (.Unreadable, "not saved", "could not be read"),
+        (.NoFolder, "not saved", "folder"),
+        (.SaveFailed { error: .DiskFull }, "not saved", "disk is full"),
+    ]
+    let app = open_page()
+    let content = page_id().child("notice").child("content")
+    for (state, head, words) in cases {
+        app.shared.settings_file = state
+        let w = ui.Scene.new<rv.desktop.Msg>(800.0, 560.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, rv.desktop.draw)
+        assert w.a11y.speak(content.child("title")).contains(head)
+        assert w.a11y.speak(content.child("message")).contains(words)
+    }
+    app.shared.settings_file = .Ready
+    let w = ui.Scene.new<rv.desktop.Msg>(800.0, 560.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, rv.desktop.draw)
+    assert w.a11y.speak(content.child("title")) == ""
+}
+
+/// Whether the thumb of the sidebar switch is between its two sides 40 ms after a change.
+fn thumb_slides(reduced: bool) -> bool {
+    let app = open_page()
+    app.shared.settings.reduced_motion = reduced
+    let w = ui.Scene.new<rv.desktop.Msg>(1000.0, 640.0)
+    w.prefer(rv.desktop.window_spec(app.shared).motion)
+    let sh = ui.FakeShell {}
+    w.now_ns = 1_000_000_000
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, rv.desktop.draw)
+    ui.dispatch_with(mut w, mut app, .ToggleTheme, rv.desktop.draw, on_harness)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, rv.desktop.draw)
+    let thumb = ui.key("root").child("sidebar").child("theme").child("overlay").child("track").child("rail").child("thumb")
+    let at = w.motion.at(thumb, .X, w.now_ns + 40_000_000)
+    at.x < -0.5 || at.x > 0.5
+}
+
+test "reduced motion stops the switch from sliding" {
+    assert thumb_slides(false)
+    assert !thumb_slides(true)
+}

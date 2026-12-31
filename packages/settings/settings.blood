@@ -1,3 +1,6 @@
+/// User settings: what they are, how they become JSON, and how the file is read and
+/// written. The file belongs to the user. One that this version cannot understand is never
+/// overwritten or deleted: a damaged one is renamed, a newer one is left alone.
 namespace rv.settings
 
 /// Dark or light theme.
@@ -8,33 +11,144 @@ pub enum Theme { Dark, Light }
 @derive(Copy, Eq, Show)
 pub struct Settings {
     pub theme: Theme = .Dark
-    /// Fast-lane interval: 500 ms, 1 s, 2 s or 5 s.
+    /// Fast-lane interval: one of `FAST_MS`.
     pub fast_ms: u64 = 1000
-    /// Chart range: 1, 5 or 10 minutes.
+    /// Chart range a new window starts with: one of `CHART_MINUTES`.
     pub chart_minutes: u64 = 1
     /// Show network rates in bits instead of bytes.
     pub network_bits: bool = false
     pub reduced_motion: bool = false
-    /// The window size to restore on start.
+    /// The window size to restore on start, in logical points. Never the size of a
+    /// maximised window.
     pub window_w: u64 = 1000
     pub window_h: u64 = 640
-    // The last visited page is F12's to design: it is a shell concept
-    // (`rv.desktop.Page`) and cannot live in this package; F12 picks a
-    // representation here (for example the page's index or its sidebar label).
+    /// Position in the sidebar of the page that was open, from 0.
+    pub page: u64 = 0
 }
+
+/// The intervals the fast lane offers, in milliseconds.
+pub const FAST_MS: [u64; 4] = [500, 1000, 2000, 5000]
+/// The chart ranges, in minutes.
+pub const CHART_MINUTES: [u64; 3] = [1, 5, 10]
+
+/// Written to the file. Raise it when an older version would misread the new file.
+pub const VERSION: u64 = 1
+/// How long the settings must stay unchanged before they are written.
+pub const SAVE_DELAY_NS: u64 = 500_000_000
+
+priv const PAGES: u64 = 9
+/// The largest side a window can have, in points.
+priv const MAX_SIDE: u64 = 16384
+/// A settings file is under 1 KiB. Anything larger is not one.
+priv const MAX_FILE: u64 = 65536
+priv const MAX_BAD_FILES: u64 = 100
 
 /// The values a fresh install runs with.
 pub fn defaults() -> Settings { Settings {} }
 
-/// Reads the settings file. The F00 stub never reads: it answers the defaults.
-/// F12 loads the real JSON, treats a missing file as defaults, renames a damaged
-/// file to `.bad` and clamps out-of-range values.
-pub fn load(path: str) -> Settings { defaults() }
+/// Moves every value into its range: the nearest allowed interval, chart range and size.
+/// The caller owns the smallest window size.
+pub fn validate(s: Settings) -> Settings {
+    Settings {
+        fast_ms: nearest(s.fast_ms, FAST_MS)
+        chart_minutes: nearest(s.chart_minutes, CHART_MINUTES)
+        window_w: std.num.clamp<u64>(s.window_w, 1, MAX_SIDE)
+        window_h: std.num.clamp<u64>(s.window_h, 1, MAX_SIDE)
+        page: if s.page < PAGES { s.page } else { 0 }
+        ..s
+    }
+}
 
-/// Writes the settings file. The F00 stub writes nothing. F12 saves atomically:
-/// a temporary file in the same folder, then a rename.
-pub fn save(path: str, s: Settings) { }
+priv fn distance(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
 
-/// Clamps out-of-range values. The F00 stub accepts everything; F12 implements
-/// the real ranges.
-pub fn validate(s: Settings) -> Settings { s }
+priv fn nearest(n: u64, allowed: [u64]) -> u64 {
+    let best = allowed[0]
+    for a in allowed {
+        if distance(n, a) < distance(n, best) { best = a }
+    }
+    best
+}
+
+/// The text of the settings file.
+pub fn encode(s: Settings) -> str {
+    let theme = match s.theme { .Dark => "dark", .Light => "light" }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("version", VERSION)
+    w.field_str("theme", theme)
+    w.field_u64("fast_ms", s.fast_ms)
+    w.field_u64("chart_minutes", s.chart_minutes)
+    w.field_bool("network_bits", s.network_bits)
+    w.field_bool("reduced_motion", s.reduced_motion)
+    w.field_u64("window_w", s.window_w)
+    w.field_u64("window_h", s.window_h)
+    w.field_u64("page", s.page)
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+/// What the bytes of a settings file mean to this version.
+@derive(Copy, Eq, Show)
+pub enum Decoded {
+    Valid { settings: Settings }
+    Newer { version: u64 }
+    Damaged
+}
+
+/// A number, or `None` when the value has another type. Negative and huge numbers go to
+/// the ends of the range; `validate` does the rest.
+priv fn number(root: std.json.DocNode, key: str, fallback: u64) -> Option<u64> {
+    let .Some(node) = root.get(key) else { return .Some(fallback) }
+    if !node.is_number() { return .None }
+    let .Some(x) = node.as_f64() else { return .None }
+    if !(x > 0.0) { return .Some(0) }
+    if x > 1_000_000_000.0 { return .Some(1_000_000_000) }
+    .Some(x.to_u64())
+}
+
+priv fn flag(root: std.json.DocNode, key: str, fallback: bool) -> Option<bool> {
+    let .Some(node) = root.get(key) else { return .Some(fallback) }
+    node.as_bool()
+}
+
+priv fn theme_of(root: std.json.DocNode) -> Option<Theme> {
+    let .Some(node) = root.get("theme") else { return .Some(.Dark) }
+    let .Some(name) = node.as_str() else { return .None }
+    .Some(if name == "light" { .Light } else { .Dark })
+}
+
+priv fn fields(root: std.json.DocNode) -> Option<Settings> {
+    let d = defaults()
+    .Some(validate(Settings {
+        theme: theme_of(root)?
+        fast_ms: number(root, "fast_ms", d.fast_ms)?
+        chart_minutes: number(root, "chart_minutes", d.chart_minutes)?
+        network_bits: flag(root, "network_bits", d.network_bits)?
+        reduced_motion: flag(root, "reduced_motion", d.reduced_motion)?
+        window_w: number(root, "window_w", d.window_w)?
+        window_h: number(root, "window_h", d.window_h)?
+        page: number(root, "page", d.page)?
+    }))
+}
+
+/// Reads the bytes of a settings file. A missing field, as in a file from an older version,
+/// takes its default and an out-of-range one is clamped. Text that is not a JSON object with
+/// a version, or a field of another type, is damage.
+pub fn decode(bytes: [u8]) -> Decoded {
+    // Some editors add this mark at the start.
+    let bom = bytes.len() >= 3 && bytes[0] == 0xEFu8 && bytes[1] == 0xBBu8 && bytes[2] == 0xBFu8
+    let text = if bom { bytes[3..bytes.len()] } else { bytes }
+    try {
+        let doc = std.json.Doc.parse_bytes(text)?
+        let root = doc.root()
+        if !root.is_object() || root.get("version") is .None { return .Damaged }
+        let .Some(version) = number(root, "version", 0) else { return .Damaged }
+        // Before the other fields: a newer version may have changed their types.
+        if version > VERSION { return .Newer { version } }
+        match fields(root) {
+            .Some(settings) => .Valid { settings }
+            .None => .Damaged
+        }
+    } catch { std.json.Bad { .. } => .Damaged }
+}

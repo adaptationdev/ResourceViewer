@@ -45,6 +45,7 @@ pub fn page_at(i: u64) -> Page {
 pub enum Msg {
     Nav(Page)
     ToggleTheme
+    Resized(ui.Size)
     Overview(views.overview.Msg)
     Cpu(views.cpu.Msg)
     Memory(views.memory.Msg)
@@ -105,14 +106,18 @@ pub fn metric_states(s: rv.sampler.Store) -> u32 {
     all
 }
 
-/// Standard window: 1000 by 640, at least 800 by 560. `dark` selects the window theme.
-pub fn window_spec(dark: bool) -> ui.app.WindowSpec {
+/// Standard window with the saved size, at least 800 by 560, and the theme and motion in force.
+pub fn window_spec(app: Shared) -> ui.app.WindowSpec {
     ui.app.WindowSpec {
         kind: .Standard {
-            initial_size: ui.Size { w: 1000.0, h: 640.0 }
+            initial_size: ui.Size {
+                w: std.num.max<f32>(app.settings.window_w.to_f32(), MIN_W)
+                h: std.num.max<f32>(app.settings.window_h.to_f32(), MIN_H)
+            }
             min: .Some(ui.Size { w: MIN_W, h: MIN_H })
         }
-        theme: if dark { .Dark } else { .Light }
+        theme: if Shared.dark(app) { .Dark } else { .Light }
+        motion: if app.settings.reduced_motion { .Reduced } else { .Full }
     }
 }
 
@@ -185,6 +190,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             cmds.focus(nav_id(page_index(p)))
         }
         .ToggleTheme => s.shared.settings.theme = if Shared.dark(s.shared) { .Light } else { .Dark },
+        .Resized(size) => s.shared.resized = .Some(size),
         .Overview(m) => cmds.scope(wrap_overview, |mut c| views.overview.on(mut s.overview, mut s.shared, move m, mut c)),
         .Cpu(m) => cmds.scope(wrap_cpu, |mut c| views.cpu.on(mut s.cpu, mut s.shared, move m, mut c)),
         .Memory(m) => cmds.scope(wrap_memory, |mut c| views.memory.on(mut s.memory, mut s.shared, move m, mut c)),

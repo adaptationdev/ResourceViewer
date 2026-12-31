@@ -1,27 +1,150 @@
-/// Settings page stub: theme, interval, chart range, network units, reduced
-/// motion. F12 (docs/plan/features/F12-settings.md) owns this view;
-/// F00 ships only the shape the shell connects to.
+/// Settings page: theme, sampling interval, chart range, network units and reduced motion.
+/// Every choice changes `Shared` at once. The main loop saves it; this page only explains
+/// what happened to the file.
 namespace rv.desktop.views.settings
 
+priv const CHOICE_H: f32 = 36.0
+/// Room around the filled part of a choice, for its focus ring.
+priv const RING: f32 = 4.0
+priv const RING_W: f32 = 2.0
+
 @derive(Copy, Eq, Show)
-pub enum Msg { Poke }
+pub enum Msg {
+    Theme(rv.settings.Theme)
+    Interval(u64)
+    Range(u64)
+    NetworkBits(bool)
+    ReducedMotion(bool)
+}
 
 @derive(Copy)
-pub struct State { pub pokes: u64 = 0 }
+pub struct State {}
 
-pub fn draw(s: State, app: rv.desktop.Shared, _store: rv.sampler.Store, mut v: ui.View<Msg>) {
-    let t = rv.widgets.palette(rv.desktop.Shared.dark(app))
-    let title = v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_SEMIBOLD) })
-    let muted = v.style(ui.Style { color: .Some(t.muted) })
-    v.col("settings", ui.Box { gap: 8.0 }) { mut v =>
-        v.text("title", "Settings", title)
-        v.text("stub", "Stub view: F12 draws the settings and saves them between runs.", muted)
-        v.text("pokes", "routed messages: ${s.pokes}", ui.StyleId.none())
+/// Title and text of the notice for a file state, or `None` when there is nothing to say.
+pub fn notice(state: rv.settings.FileState) -> Option<(str, str)> {
+    let unsaved = "Changes are not saved"
+    match state {
+        .Ready => .None
+        .Damaged => .Some(("Settings were reset", "The settings file was damaged. It is kept in the same folder with a name ending in .bad, and changes are saved in a new file."))
+        .Stuck => .Some((unsaved, "The settings file is damaged and could not be renamed. It was left as it is, so changes last until you close the app."))
+        .Newer { .. } => .Some((unsaved, "A newer version of Resource Viewer wrote the settings file. It was left as it is, so changes last until you close the app."))
+        .Unreadable => .Some((unsaved, "The settings file could not be read. It was left as it is, so changes last until you close the app."))
+        .NoFolder => .Some((unsaved, "The system did not name a folder for settings, so changes last until you close the app."))
+        .SaveFailed { error } => {
+            let why = match error {
+                .ReadOnly => "The settings file or its folder is read-only."
+                .DiskFull => "The disk is full."
+                .Os => "The system could not write the settings file."
+            }
+            .Some((unsaved, "${why} The app keeps running, and tries again after the next change."))
+        }
     }
 }
 
-pub fn on(mut s: State, mut _app: rv.desktop.Shared, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+/// One option of a group. It is a radio button for screen readers, and `group` is part of
+/// what they say, because "5 s" alone means little.
+priv fn choice(mut v: ui.View<Msg>, i: u64, group: str, label: str, width: f32, selected: bool, msg: Msg, dark: bool) {
+    let p = rv.widgets.palette(dark)
+    let hover: Option<ui.Color> = if selected { .None } else { .Some(p.text.with_alpha(0.08)) }
+    let font = ui.Font.sized(13.0, if selected { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
+    let side = std.f32.floor(std.num.max<f32>((width - v.measure_text(label, font)) * 0.5, RING))
+    let action = v.style(ui.Style {
+        font
+        color: .Some(if selected { p.on_accent } else { p.text })
+        bg: .Some(ui.Color.clear())
+        hover_bg: hover
+        pressed_bg: hover
+        border_w: RING_W
+        border: .Some(ui.Color.clear())
+        pressed_border: .Some(p.accent)
+        radius: 9.0
+        pad: ui.Insets { left: side, top: 9.0, right: 0.0, bottom: 9.0 }
+    })
+    v.stack("choice${i}", ui.Box { w: .Fixed(width), h: .Fixed(CHOICE_H) }) { mut v =>
+        if selected {
+            v.col("back", ui.Box { h: .Fill, pad: ui.Insets.all(RING) }) { mut v =>
+                v.decorative()
+                v.col("fill", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(p.accent), radius: 6.0 }) }) { mut _v => }
+            }
+        }
+        v.button_box(rv.widgets.ACTION, label, .Fill, .Fill, action, msg)
+        v.describe(0, group)
+        v.describe_radio(selected)
+    }
+}
+
+/// A setting: its name and what it does on the left, its choices on the right.
+priv fn setting(mut v: ui.View<Msg>, key: str, name: str, help: str, labels: [str], width: f32, dark: bool, option: |u64| -> (bool, Msg)) {
+    let p = rv.widgets.palette(dark)
+    let name_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(p.text) })
+    let help_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(p.muted) })
+    v.row(key, ui.Box { gap: 16.0, align: .Center }) { mut v =>
+        v.col("words", ui.Box { gap: 3.0 }) { mut v =>
+            v.text("name", name, name_st)
+            v.text("help", help, help_st)
+        }
+        let track = v.style(ui.Style { bg: .Some(p.surface), radius: 9.0 })
+        v.row("choices", ui.Box { w: .Hug, style: track }) { mut v =>
+            for i in 0..labels.len() {
+                let (selected, msg) = option(i)
+                choice(mut v, i, name, labels[i], width, selected, msg, dark)
+            }
+        }
+    }
+}
+
+priv fn folder() -> str {
+    match std.os.target() {
+        .Windows => "%APPDATA%\\ResourceViewer"
+        .MacOs => "~/Library/Application Support/ResourceViewer"
+        _ => "resource-viewer in your configuration folder (~/.config)"
+    }
+}
+
+pub fn draw(_s: State, app: rv.desktop.Shared, _store: rv.sampler.Store, mut v: ui.View<Msg>) {
+    let now = app.settings
+    let dark = rv.desktop.Shared.dark(app)
+    let t = rv.widgets.palette(dark)
+    let title = v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let muted = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    v.scroll("settings", ui.Box { h: .Fill, gap: 16.0 }) { mut v =>
+        v.text("title", "Settings", title)
+        v.describe_heading()
+        if notice(app.settings_file) is .Some((head, message)) {
+            ui.kit.callout(mut v, "notice", .Warn, head, message, if dark { .Dark } else { .Light })
+        }
+        setting(mut v, "theme", "Theme", "The colours of the whole window.", ["Dark", "Light"], 70.0, dark) { i =>
+            let theme: rv.settings.Theme = if i == 0 { .Dark } else { .Light }
+            (now.theme == theme, .Theme(theme))
+        }
+        setting(mut v, "interval", "Sampling interval", "How often CPU, memory, disk and network are read. A change starts their charts again, because old and new points are not the same time apart.", ["500 ms", "1 s", "2 s", "5 s"], 74.0, dark) { i =>
+            let ms = rv.settings.FAST_MS[i]
+            (now.fast_ms == ms, .Interval(ms))
+        }
+        setting(mut v, "range", "Chart range", "The time every chart shows, now and after a restart.", ["1 min", "5 min", "10 min"], 74.0, dark) { i =>
+            let minutes = rv.settings.CHART_MINUTES[i]
+            (now.chart_minutes == minutes, .Range(minutes))
+        }
+        setting(mut v, "network", "Network units", "Network rates per second.", ["Bytes", "Bits"], 70.0, dark) { i =>
+            (now.network_bits == (i == 1), .NetworkBits(i == 1))
+        }
+        setting(mut v, "motion", "Reduced motion", "Switches jump to their new side instead of sliding, and the mouse wheel scrolls without gliding.", ["Off", "On"], 70.0, dark) { i =>
+            (now.reduced_motion == (i == 1), .ReducedMotion(i == 1))
+        }
+        ui.kit.divider_h(mut v, "rule", if dark { .Dark } else { .Light })
+        v.text("where", "These settings, the window size and the last page are kept in settings.json, in ${folder()}. The file holds nothing about you or this computer.", muted)
+    }
+}
+
+pub fn on(mut _s: State, mut app: rv.desktop.Shared, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
     match move msg {
-        .Poke => s.pokes += 1,
+        .Theme(theme) => app.settings.theme = theme
+        .Interval(ms) => app.settings.fast_ms = ms
+        .Range(minutes) => {
+            app.settings.chart_minutes = minutes
+            app.chart_minutes = minutes
+        }
+        .NetworkBits(bits) => app.settings.network_bits = bits
+        .ReducedMotion(on) => app.settings.reduced_motion = on
     }
 }

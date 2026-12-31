@@ -1,8 +1,296 @@
 namespace rv.settings
 
-test "a missing file means defaults" {
-    assert load("no-such-file.json") == defaults()
-    let d = defaults()
-    assert d.theme is .Dark
-    assert d.fast_ms == 1000
+// Every test uses the in-memory file system: none can reach a real settings folder.
+
+const FILE: str = "/cfg/app/settings.json"
+
+fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/cfg/app")?
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+fn sample() -> Settings {
+    Settings {
+        theme: .Light, fast_ms: 5000, chart_minutes: 10, network_bits: true, reduced_motion: true,
+        window_w: 1234, window_h: 777, page: 6,
+    }
+}
+
+/// How many files the settings folder holds, so a forgotten temporary file is noticed.
+fn file_count() -> u64 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.list("/cfg/app")?.len() }
+
+// A folder that cannot be written, a full disk, and a file that cannot be opened.
+
+layer ReadOnlyFolder: std.sys.Fs needs { std.sys.Fs } {
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Denied, path: "x" }
+    }
+    ..
+}
+
+layer ReadOnlyFile: std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if how is .WriteOnly { fail std.sys.IoError { kind: .Denied, path: "x" } }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+layer FullDisk: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Other { code: std.os.ENOSPC }, path: "x" }
+    }
+    ..
+}
+
+layer NoRename: std.sys.Fs needs { std.sys.Fs } {
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Denied, path: "x" }
+    }
+    ..
+}
+
+layer Locked: std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Denied, path: "x" }
+    }
+    ..
+}
+
+test "a missing file means defaults and writes nothing" {
+    provide { std.sys.MemFs } {
+        let got = load(FILE)
+        assert got.settings == defaults()
+        assert got.state is .Ready
+        assert !std.sys.Fs.exists("/cfg")?
+        let d = defaults()
+        assert d.theme is .Dark
+        assert d.fast_ms == 1000
+        assert d.chart_minutes == 1
+    }
+}
+
+test "every setting survives a save and a load" {
+    provide { std.sys.MemFs } {
+        assert save(FILE, sample()) is .Ready
+        let got = load(FILE)
+        assert got.settings == sample()
+        assert got.state is .Ready
+        assert save(FILE, defaults()) is .Ready
+        assert load(FILE).settings == defaults()
+        assert file_count()? == 1
+    }
+}
+
+test "damaged files are damage and nothing traps" {
+    let whole = encode(sample())
+    for text in [
+        "", "   ", "null", "[]", "7", "\"settings\"", "{}", "{\"theme\":\"dark\"}",
+        "{\"version\":\"1\"}", "{\"version\":null}", "{\"version\":1,\"fast_ms\":\"1000\"}",
+        "{\"version\":1,\"theme\":3}", "{\"version\":1,\"network_bits\":1}",
+        "{\"version\":1,\"page\":null}", "{\"version\":1} trailing", "{\"version\":1",
+    ] {
+        assert decode(text) is .Damaged
+    }
+    // Every cut of a real file, as after a power loss, except one that only lost its line end.
+    let bytes = std.bytes.of_str(whole)
+    for n in 0..bytes.len() - 1 { assert decode(bytes[0..n]) is .Damaged }
+    assert decode([0u8, 0u8, 0u8, 0u8]) is .Damaged
+    assert decode([0xFFu8, 0xFEu8, 0x7Bu8, 0x7Du8]) is .Damaged
+}
+
+test "a damaged file is renamed and earlier bad files are kept" {
+    provide { std.sys.MemFs } {
+        put(FILE, "first {")?
+        let got = load(FILE)
+        assert got.settings == defaults()
+        assert got.state is .Damaged
+        assert !std.sys.Fs.exists(FILE)?
+        assert std.sys.Fs.read_text("/cfg/app/settings.json.bad")? == "first {"
+        put(FILE, "second {")?
+        assert load(FILE).state is .Damaged
+        put(FILE, "third {")?
+        assert load(FILE).state is .Damaged
+        assert std.sys.Fs.read_text("/cfg/app/settings.json.bad")? == "first {"
+        assert std.sys.Fs.read_text("/cfg/app/settings.json.bad2")? == "second {"
+        assert std.sys.Fs.read_text("/cfg/app/settings.json.bad3")? == "third {"
+        assert load(FILE).state is .Ready
+        assert save(FILE, sample()) is .Ready
+        assert load(FILE).settings == sample()
+        assert file_count()? == 4
+    }
+}
+
+test "a damaged file that cannot be renamed is never written over" {
+    provide { std.sys.MemFs } {
+        put(FILE, "mine {")?
+        provide { NoRename } {
+            assert load(FILE).state is .Stuck
+            assert save(FILE, sample()) is .Stuck
+        }
+        assert std.sys.Fs.read_text(FILE)? == "mine {"
+        assert file_count()? == 1
+    }
+}
+
+test "a newer file is left untouched, also when a setting changes" {
+    let newer = "{\"version\":2,\"theme\":{\"name\":\"sepia\"},\"fast_ms\":[1]}"
+    provide { std.sys.MemFs } {
+        put(FILE, newer)?
+        let got = load(FILE)
+        assert got.settings == defaults()
+        assert got.state == .Newer { version: 2 }
+        assert save(FILE, sample()) == .Newer { version: 2 }
+        assert std.sys.Fs.read_text(FILE)? == newer
+        assert file_count()? == 1
+    }
+}
+
+test "a file that became newer or damaged while the app ran is not lost" {
+    provide { std.sys.MemFs } {
+        assert save(FILE, sample()) is .Ready
+        put(FILE, "{\"version\":9}")?
+        assert save(FILE, defaults()) is .Newer { .. }
+        assert std.sys.Fs.read_text(FILE)? == "{\"version\":9}"
+        put(FILE, "oops")?
+        assert save(FILE, sample()) is .Damaged
+        assert std.sys.Fs.read_text("/cfg/app/settings.json.bad")? == "oops"
+        assert load(FILE).settings == sample()
+    }
+}
+
+test "a file from an older version keeps its values and gets defaults for the rest" {
+    provide { std.sys.MemFs } {
+        let old = "{\"version\":0,\"theme\":\"light\",\"fast_ms\":2000}"
+        put(FILE, old)?
+        let got = load(FILE)
+        assert got.state is .Ready
+        assert got.settings == Settings { theme: .Light, fast_ms: 2000 }
+        // Reading alone changes nothing.
+        assert std.sys.Fs.read_text(FILE)? == old
+        assert save(FILE, got.settings) is .Ready
+        assert std.sys.Fs.read_text(FILE)?.contains("\"version\":1")
+        assert load(FILE).settings == got.settings
+    }
+}
+
+test "values out of range are clamped" {
+    let text = "{\"version\":1,\"theme\":\"sepia\",\"fast_ms\":-4,\"chart_minutes\":1e300,\"window_w\":0,\"window_h\":99999999,\"page\":9}"
+    assert decode(text) == .Valid { settings: Settings { fast_ms: 500, chart_minutes: 10, window_w: 1, window_h: 16384 } }
+    assert decode("{\"version\":1,\"fast_ms\":1700.5,\"chart_minutes\":4,\"page\":8}") == .Valid {
+        settings: Settings { fast_ms: 2000, chart_minutes: 5, page: 8 }
+    }
+    assert validate(sample()) == sample()
+    assert validate(defaults()) == defaults()
+}
+
+test "a byte order mark is not damage" {
+    let text = [0xEFu8, 0xBBu8, 0xBFu8].to_vec()
+    text.push_bytes(encode(sample()))
+    assert decode(text) == .Valid { settings: sample() }
+}
+
+test "a read-only file, a read-only folder or a full disk is reported and the old file stays" {
+    provide { std.sys.MemFs } {
+        assert save(FILE, sample()) is .Ready
+        provide { ReadOnlyFolder } {
+            assert load(FILE).settings == sample()
+            assert save(FILE, defaults()) == .SaveFailed { error: .ReadOnly }
+        }
+        provide { ReadOnlyFile } {
+            assert load(FILE).settings == sample()
+            assert save(FILE, defaults()) == .SaveFailed { error: .ReadOnly }
+        }
+        provide { FullDisk } { assert save(FILE, defaults()) == .SaveFailed { error: .DiskFull } }
+        assert load(FILE).settings == sample()
+        assert file_count()? == 1
+    }
+}
+
+test "a file that cannot be read is not written over" {
+    provide { std.sys.MemFs } {
+        assert save(FILE, sample()) is .Ready
+        provide { Locked } {
+            assert load(FILE) == Loaded { settings: defaults(), state: .Unreadable }
+            assert save(FILE, defaults()) is .Unreadable
+        }
+        assert load(FILE).settings == sample()
+        // A folder with the file's name, and a file far too large to be settings.
+        std.sys.Fs.make_dir_all("/cfg/dir/settings.json")?
+        assert load("/cfg/dir/settings.json").state is .Unreadable
+        let big = "{\"version\":1,\"x\":\"${"a".repeat(70000)}\"}"
+        put(FILE, big)?
+        assert save(FILE, sample()) is .Unreadable
+        assert std.sys.Fs.read_text(FILE)?.len() == big.len()
+    }
+}
+
+test "the folder follows each system's rules" {
+    let win = std.sys.EnvMap.from([("APPDATA", "C:\\Users\\someone\\AppData\\Roaming")])?
+    provide { std.sys.Env.Fixed(move win) } {
+        assert path_for(.Windows) == .Some("C:\\Users\\someone\\AppData\\Roaming\\ResourceViewer\\settings.json")
+        assert path_for(.MacOs) is .None
+        assert path_for(.Linux) is .None
+    }
+    let home = std.sys.EnvMap.from([("HOME", "/home/someone")])?
+    provide { std.sys.Env.Fixed(move home) } {
+        assert path_for(.Linux) == .Some("/home/someone/.config/resource-viewer/settings.json")
+        assert path_for(.MacOs) == .Some("/home/someone/Library/Application Support/ResourceViewer/settings.json")
+    }
+    let xdg = std.sys.EnvMap.from([("HOME", "/home/someone"), ("XDG_CONFIG_HOME", "/data/cfg")])?
+    provide { std.sys.Env.Fixed(move xdg) } {
+        assert path_for(.Linux) == .Some("/data/cfg/resource-viewer/settings.json")
+    }
+    let relative = std.sys.EnvMap.from([("APPDATA", "somewhere")])?
+    provide { std.sys.Env.Fixed(move relative) } { assert path_for(.Windows) is .None }
+}
+
+test "a write waits for 500 ms without changes and happens once" {
+    let ms = 1_000_000u64
+    let saver = Saver.new(defaults())
+    assert !Saver.due(mut saver, defaults(), 10_000 * ms)
+    assert !Saver.unsaved(saver, defaults())
+    let a = Settings { theme: .Light }
+    let b = Settings { theme: .Light, fast_ms: 500 }
+    assert !Saver.due(mut saver, a, 10_100 * ms)
+    assert !Saver.due(mut saver, a, 10_500 * ms)
+    // A second change starts the wait again.
+    assert !Saver.due(mut saver, b, 10_550 * ms)
+    assert !Saver.due(mut saver, b, 11_049 * ms)
+    assert Saver.unsaved(saver, b)
+    assert Saver.due(mut saver, b, 11_050 * ms)
+    assert Saver.finish(mut saver, b, .Ready, .Ready) is .Ready
+    assert !Saver.unsaved(saver, b)
+    assert !Saver.due(mut saver, b, 20_000 * ms)
+    // A change that is undone in time needs no write.
+    assert !Saver.due(mut saver, a, 20_100 * ms)
+    assert !Saver.due(mut saver, b, 20_200 * ms)
+    assert !Saver.due(mut saver, b, 30_000 * ms)
+}
+
+test "a failed write is not repeated until something changes" {
+    let ms = 1_000_000u64
+    let saver = Saver.new(defaults())
+    let a = Settings { theme: .Light }
+    assert !Saver.due(mut saver, a, 1_000 * ms)
+    assert Saver.due(mut saver, a, 1_500 * ms)
+    let failed = FileState.SaveFailed { error: .ReadOnly }
+    assert Saver.finish(mut saver, a, .Ready, failed) == failed
+    assert !Saver.due(mut saver, a, 60_000 * ms)
+    // It is still tried once more when the app closes.
+    assert Saver.unsaved(saver, a)
+    let b = Settings { theme: .Light, page: 3 }
+    assert !Saver.due(mut saver, b, 60_100 * ms)
+    assert Saver.due(mut saver, b, 60_600 * ms)
+    assert Saver.finish(mut saver, b, failed, .Ready) is .Ready
+}
+
+test "the notice about a damaged file outlives the first save" {
+    let saver = Saver.new(defaults())
+    let a = Settings { theme: .Light }
+    assert Saver.finish(mut saver, a, .Damaged, .Ready) is .Damaged
+    assert !Saver.unsaved(saver, a)
+    let failed = FileState.SaveFailed { error: .DiskFull }
+    assert Saver.finish(mut saver, a, .Damaged, failed) == failed
+    assert Saver.finish(mut saver, a, .Newer { version: 2 }, .Ready) is .Ready
 }
