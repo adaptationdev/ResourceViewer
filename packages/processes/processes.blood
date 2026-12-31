@@ -2,10 +2,14 @@
 /// Each OS reader stamps `taken_ns` and fills `start_us` from one source.
 namespace rv.processes
 
-pub layer Live: rv.core.Processes needs { std.sys.Fs, WindowsOs, DarwinOs, UnixOs } {
+fn drop_details(move m: std.sync.Mutex<Details>) { let _ = std.sync.Mutex.into_inner(move m) }
+
+pub layer Live(): rv.core.Processes needs { std.sys.Fs, WindowsOs, DarwinOs, UnixOs } {
+    let details: std.sync.Mutex<Details> = std.sync.Mutex.new(Details.new())
+    defer drop_details(move details)
     fn read() -> rv.core.ProcessReading fails { rv.core.CollectError } {
         match std.os.target() {
-            .Windows => read_windows()?,
+            .Windows => details.with { mut d => read_windows(mut d)? },
             .Linux => read_linux()?,
             .MacOs => read_darwin()?,
             .Wasm => fail .Unsupported,

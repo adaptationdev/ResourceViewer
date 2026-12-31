@@ -627,3 +627,68 @@ test "a child we started dies, and a stale id leaves it alive" {
         assert ended
     }
 }
+
+fn plain_row(pid: u32, start_us: i64, command: Option<str>, user: Option<str>, threads: u32) -> rv.core.Process {
+    process_row(pid, start_us, 0, "app", command, user, .Sleeping, .Some(threads), .Some(7), .Some(9))
+}
+
+test "a remembered process keeps its details and takes the new counters" {
+    let d = Details.new()
+    Details.remember(mut d, [plain_row(8, 100, .Some("app --one"), .Some("tester"), 2)])
+    let now = process_row(8, 100, 4, "app", .None, .None, .Running, .Some(5), .Some(70), .Some(90))
+    let row = Details.recall(d, now) ?? plain_row(0, 0, .None, .None, 1)
+    assert row.command == .Some("app --one") && row.user == .Some("tester")
+    assert row.id == now.id && row.parent == 4 && row.state is .Running
+    assert row.threads == .Some(5) && row.cpu_ns == .Some(70) && row.memory == .Some(90)
+}
+
+test "a reused pid, an exited process and a forgotten one are asked again" {
+    let d = Details.new()
+    let first = plain_row(8, 100, .Some("app --secret"), .Some("tester"), 2)
+    Details.remember(mut d, [first.clone()])
+    // The new owner of the pid must never show the command of the old one.
+    assert Details.recall(d, plain_row(8, 101, .None, .None, 2)) is .None
+    // No threads: it may have exited while somebody holds it open.
+    assert Details.recall(d, plain_row(8, 100, .None, .None, 0)) is .None
+    assert Details.recall(d, first) is .Some(_)
+    // Gone from one reading: nothing about it is kept.
+    Details.remember(mut d, [plain_row(12, 100, .Some("other"), .Some("tester"), 2)])
+    assert Details.recall(d, first) is .None
+}
+
+test "missing details are asked for three times and then accepted" {
+    let d = Details.new()
+    let bare = plain_row(8, 100, .None, .Some("tester"), 2)
+    for _ in 0..2u64 {
+        Details.remember(mut d, [bare.clone()])
+        assert Details.recall(d, bare) is .None
+    }
+    Details.remember(mut d, [bare.clone()])
+    assert Details.recall(d, bare) is .Some(_)
+    // The count belongs to one process, not to its pid.
+    Details.remember(mut d, [plain_row(8, 200, .None, .None, 2)])
+    assert Details.recall(d, plain_row(8, 200, .None, .None, 2)) is .None
+}
+
+test "later windows scans open only new processes and say the same" {
+    if !(std.os.target() is .Windows) { std.test.skip("the cache is for Windows"); return }
+    provide { WindowsOs } {
+        let d = Details.new()
+        let first = read_windows(mut d)?.processes
+        assert d.asked * 2 > first.len()
+        for _ in 0..2u64 { let _ = read_windows(mut d)? }
+        let last = read_windows(mut d)?.processes
+        // Others may start and end meanwhile, but not half of the list.
+        assert d.asked * 2 < last.len()
+        let same: u64 = 0
+        for a in first {
+            for b in last {
+                if a.id == b.id && a.command is .Some(_) {
+                    assert b.command == a.command && b.user == a.user
+                    same += 1
+                }
+            }
+        }
+        assert same > 0
+    }
+}

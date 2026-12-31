@@ -486,6 +486,51 @@ fn has_exited(handle: u64) -> bool needs { WindowsOs } {
     WindowsOs.get_exit_code(handle, mut code) != 0 && code != WIN_STILL_ACTIVE
 }
 
+/// Command line and user of one process. Neither changes while the process lives.
+priv struct Known { start_us: i64, command: Option<str>, user: Option<str>, asks: u32 }
+
+/// How often a process is asked again while something is missing: one that has just started
+/// may not have its command line yet, and one that belongs to another user never tells.
+priv const WIN_ASKS: u32 = 3
+
+/// What earlier reads learned, by pid. Opening every process again at each read costs as much
+/// as the list itself. Holds only processes of the latest read, so it cannot grow.
+pub struct Details {
+    priv known: Map<u32, Known>
+    /// How many processes the latest read had to open.
+    pub asked: u64 = 0
+}
+
+pub fn Details.new() -> Details { Details { known: Map.new() } }
+
+/// The row with its remembered command and user, or `None` when the process must be asked.
+/// Another start time is another process under the same pid. One without threads may have
+/// exited, and only its handle can tell.
+pub fn Details.recall(d: Details, row: rv.core.Process) -> Option<rv.core.Process> {
+    if (row.threads ?? 0) == 0 { return .None }
+    let .Some(k) = d.known.get_view(row.id.pid) else { return .None }
+    if k.start_us != row.id.start_us { return .None }
+    if k.asks < WIN_ASKS && (k.command is .None || k.user is .None) { return .None }
+    .Some(with_details(row, k.command.clone(), k.user.clone()))
+}
+
+/// Keeps the details of `rows`, the complete result of one read, and forgets every other process.
+pub fn Details.remember(mut d: Details, rows: [rv.core.Process]) {
+    let next: Map<u32, Known> = Map.with_capacity(rows.len())
+    for row in rows {
+        let asks: u32 = match d.known.get_view(row.id.pid) {
+            .Some(k) => if k.start_us == row.id.start_us { std.num.min<u32>(k.asks + 1, WIN_ASKS) } else { 1 }
+            .None => 1
+        }
+        next.insert(row.id.pid, Known { start_us: row.id.start_us, command: row.command.clone(), user: row.user.clone(), asks })
+    }
+    d.known = move next
+}
+
+fn with_details(row: rv.core.Process, command: Option<str>, user: Option<str>) -> rv.core.Process {
+    process_row(row.id.pid, row.id.start_us, row.parent, row.name, command, user, row.state, row.threads, row.cpu_ns, row.memory)
+}
+
 /// `None` means the process ended after the snapshot and the row should be dropped,
 /// including when its pid now belongs to another process: that one's command and
 /// user must not land on this row. `Some` is the row to keep; command and user stay
@@ -526,7 +571,7 @@ fn enrich(
     ))
 }
 
-pub fn read_windows() -> rv.core.ProcessReading needs { WindowsOs } fails { rv.core.CollectError } {
+pub fn read_windows(mut details: Details) -> rv.core.ProcessReading needs { WindowsOs } fails { rv.core.CollectError } {
     if !win_only() { fail .Unsupported }
     let taken_ns: u64 = std.perf.now_ns()
     let heap: u64 = WindowsOs.get_process_heap()
@@ -545,11 +590,15 @@ pub fn read_windows() -> rv.core.ProcessReading needs { WindowsOs } fails { rv.c
     // Windows always lists at least itself; no rows means the layout was not understood.
     if raw.len() == 0 { fail .Malformed }
     let procs: Vec<rv.core.Process> = Vec.with_capacity(raw.len())
+    details.asked = 0
     for i in 0..raw.len() {
+        if Details.recall(details, raw[i]) is .Some(row) { procs.push(row); continue }
+        details.asked += 1
         if enrich(raw[i], boot, cmd_raw, tok_raw, mut tok_buf, mut name_buf, mut dom_buf, mut cache) is .Some(row) {
             procs.push(row)
         }
     }
+    Details.remember(mut details, procs)
     rv.core.ProcessReading { taken_ns, processes: procs }
 }
 
