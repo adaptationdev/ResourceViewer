@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Resource Viewer
+Comment=Live CPU, memory, disk, network, GPU, sensor and process statistics
+Exec=resource-viewer
+Icon=resource-viewer
+Categories=System;Monitor;
+Terminal=false

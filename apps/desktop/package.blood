@@ -5,6 +5,8 @@ Package {
     version: "0.1.0"
     entry: "rv.desktop.main"
     windows: Windows { icon: "assets/icon.ico", product: "Resource Viewer", description: "Resource Viewer" }
+    // A window application: Windows opens no console with it.
+    ffi: .Some { value: Ffi { symbols: [], windows: Link { ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] } } }
     // .Env: only to find the folder of the settings file (APPDATA, XDG_CONFIG_HOME, HOME).
     caps: [.Fs, .Stdio, .Scheduler, .Clock, .Env]
     deps: [
