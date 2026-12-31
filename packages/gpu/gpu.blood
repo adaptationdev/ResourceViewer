@@ -1,20 +1,67 @@
 namespace rv.gpu
 
-// F10 declares the foreign OS calls here as a `shareable extern service Os { ... }`
-// (one op per symbol, each tagged `@target(os: "...")`, mirrored in `ffi.symbols`
-// in package.blood; NVML is loaded at run time through `@indirect`). Blood 0.0.28
-// rejects an extern service with no functions, so the F00 stub carries the wiring
-// only: `ffi: Ffi { symbols: [] }` in the manifest.
-
-/// Live GPU collector (medium lane). F00 ships a stub that is unsupported on
-/// every OS; F10 adds the readers.
-pub layer Live: rv.core.Gpus needs { std.sys.Fs } {
+/// Live GPU collector (medium lane). One entry per hardware GPU. A field the driver does not
+/// offer is `None`. A machine with no GPU this package can read is `.Unsupported`, never an
+/// empty list.
+pub layer Live: rv.core.Gpus needs { std.sys.Fs, WinOs, DarwinOs } {
     fn read() -> rv.core.GpuReading fails { rv.core.CollectError } {
         match std.os.target() {
-            .Windows => fail .Unsupported,
-            .Linux => fail .Unsupported,
-            .MacOs => fail .Unsupported,
+            .Windows => read_windows()?,
+            .Linux => read_linux()?,
+            .MacOs => read_darwin()?,
             .Wasm => fail .Unsupported,
         }
     }
+}
+
+/// Little-endian `u32` at `b[at..at + 4]`, or `None` when the span is short.
+priv fn le_u32(b: [u8], at: u64) -> Option<u32> {
+    if b.len() < 4 || at > b.len() - 4 { return .None }
+    .Some(b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24))
+}
+
+/// Little-endian `u64` at `b[at..at + 8]`, or `None` when the span is short.
+priv fn le_u64(b: [u8], at: u64) -> Option<u64> {
+    let lo = le_u32(b, at)?
+    let hi = le_u32(b, at + 4)?
+    .Some(lo.to_u64() | (hi.to_u64() << 32))
+}
+
+/// UTF-16LE text from `at` up to its NUL. `None` when there is no NUL before `end`.
+priv fn wide_text(b: [u8], at: u64, end: u64) -> Option<str> {
+    if end > b.len() { return .None }
+    let units = Vec.new<u16>()
+    let i = at
+    while i + 1 < end {
+        let unit = b[i].to_u16() | (b[i + 1].to_u16() << 8)
+        if unit == 0 { return .Some(std.utf16.utf16_to_utf8_lossy(units.view_of())) }
+        units.push(unit)
+        i += 2
+    }
+    .None
+}
+
+/// The sampler pairs readings by name, so two cards with one name become `name #1` and
+/// `name #2`. Callers pass the cards in an order that does not change between readings.
+priv fn split_shared_names(mut gpus: Vec<rv.core.Gpu>) {
+    let taken = std.Set.new<str>()
+    let shared = std.Set.new<str>()
+    for g in gpus {
+        if !taken.insert_str_view(g.name) { let _ = shared.insert_str_view(g.name) }
+    }
+    for i in 0..gpus.len() {
+        if !shared.contains_str(gpus[i].name) { continue }
+        let n: u64 = 1
+        while taken.contains("${gpus[i].name} #${n}") { n += 1 }
+        let name = "${gpus[i].name} #${n}"
+        let _ = taken.insert(name.clone())
+        gpus[i].name = name
+    }
+}
+
+/// A finished reading. No GPU at all is `.Unsupported`.
+priv fn reading_of(taken_ns: u64, move gpus: Vec<rv.core.Gpu>) -> rv.core.GpuReading fails { rv.core.CollectError } {
+    if gpus.len() == 0 { fail .Unsupported }
+    split_shared_names(mut gpus)
+    rv.core.GpuReading { taken_ns, gpus }
 }

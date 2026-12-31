@@ -1,0 +1,149 @@
+/// macOS GPU readings from IOKit. Each `IOAccelerator` service (`kIOAcceleratorClassName` in
+/// `IOKit/graphics/IOAccelTypes.h`) has a `PerformanceStatistics` dictionary. Apple does not
+/// document its keys, so every key may be missing, and a missing key is `None`:
+///
+/// - `Device Utilization %`: 0 to 100.
+/// - `In use system memory`: bytes. Apple silicon has no memory of its own, so there is no total.
+///
+/// Both keys are the ones the open source monitor Stats reads (exelban/stats,
+/// `Modules/GPU/reader.swift`). The name is the `model` property of the service, which other
+/// drivers may not have. There is no unprivileged source for temperature or power.
+///
+/// This file was type-checked and cross-lowered. It has never run.
+///
+/// Ownership is as in `rv.disk`: `IOServiceMatching` returns a reference that
+/// `IOServiceGetMatchingServices` always consumes. The iterator, the services, created keys and
+/// copied properties are released on every path. `CFDictionaryGetValue` only lends its result.
+namespace rv.gpu
+
+priv const DARWIN_CF_UTF8: u32 = 0x08000100
+/// `kCFNumberSInt64Type`.
+priv const DARWIN_CF_SINT64: i64 = 4
+priv const DARWIN_MAX_SERVICES: u64 = 256
+
+/// Calls behind the macOS reading. `u64` stands for a CoreFoundation reference, 0 for `NULL`.
+pub shareable extern service DarwinOs {
+    @target(os: "macos")
+    priv fn io_service_matching(class: std.ffi.CStr) -> u64 = "IOServiceMatching";
+    @target(os: "macos")
+    priv fn io_service_get_matching_services(main_port: u32, matching: u64, mut iterator: u32) -> i32 = "IOServiceGetMatchingServices";
+    @target(os: "macos")
+    priv fn io_iterator_next(iterator: u32) -> u32 = "IOIteratorNext";
+    @target(os: "macos")
+    priv fn io_iterator_is_valid(iterator: u32) -> u32 = "IOIteratorIsValid";
+    @target(os: "macos")
+    priv fn io_object_release(object: u32) -> i32 = "IOObjectRelease";
+    @target(os: "macos")
+    priv fn io_create_property(entry: u32, key: u64, allocator: u64, options: u32) -> u64 = "IORegistryEntryCreateCFProperty";
+    @target(os: "macos")
+    priv fn cf_release(object: u64) = "CFRelease";
+    @target(os: "macos")
+    priv fn cf_get_type_id(object: u64) -> u64 = "CFGetTypeID";
+    @target(os: "macos")
+    priv fn cf_dictionary_type() -> u64 = "CFDictionaryGetTypeID";
+    @target(os: "macos")
+    priv fn cf_number_type() -> u64 = "CFNumberGetTypeID";
+    @target(os: "macos")
+    priv fn cf_string_type() -> u64 = "CFStringGetTypeID";
+    @target(os: "macos")
+    priv fn cf_string_create(allocator: u64, text: std.ffi.CStr, encoding: u32) -> u64 = "CFStringCreateWithCString";
+    @target(os: "macos")
+    priv fn cf_string_get(string: u64, @ptr mut out: [u8], cap: i64, encoding: u32) -> u8 = "CFStringGetCString";
+    @target(os: "macos")
+    priv fn cf_dictionary_get(dictionary: u64, key: u64) -> u64 = "CFDictionaryGetValue";
+    @target(os: "macos")
+    priv fn cf_number_get(number: u64, kind: i64, mut value: i64) -> u8 = "CFNumberGetValue";
+}
+
+/// One GPU out of the values the registry gave. A share above 100 and a negative size are not
+/// readings.
+pub fn darwin_gpu(model: Option<str>, percent: Option<i64>, in_use: Option<i64>) -> rv.core.Gpu {
+    let gpu = rv.core.Gpu { name: "GPU" }
+    if model is .Some(name) && !name.trim().is_empty() { gpu.name = name.trim().clone() }
+    if percent is .Some(p) && p >= 0 && p <= 100 { gpu.load = .Some(.Ratio(p.to_f32() / 100.0)) }
+    if in_use is .Some(n) && n >= 0 { gpu.memory_used = .Some(n.to_u64()) }
+    gpu
+}
+
+priv fn read_darwin() -> rv.core.GpuReading needs { DarwinOs } fails { rv.core.CollectError } {
+    if !(std.os.target() is .MacOs) { fail .Unsupported }
+    let services = darwin_services()?
+    defer darwin_release(services)
+    let gpus = [darwin_read_gpu(s) for s in services]
+    reading_of(std.perf.now_ns(), move gpus)?
+}
+
+/// Every accelerator, each with a reference the caller releases.
+priv fn darwin_services() -> Vec<u32> needs { DarwinOs } fails { rv.core.CollectError } {
+    if !(std.os.target() is .MacOs) { fail .Unsupported }
+    for _try in 0..4 {
+        let matching = DarwinOs.io_service_matching(c"IOAccelerator")
+        if matching == 0 { fail .Unsupported }
+        let iterator: u32 = 0
+        // Port 0 is MACH_PORT_NULL, which IOKit takes as the default port.
+        let kr = DarwinOs.io_service_get_matching_services(0, matching, mut iterator)
+        if kr != 0 { fail .Os { code: kr.to_i64() } }
+        if iterator == 0 { fail .Unsupported }
+        defer { let _ = DarwinOs.io_object_release(iterator) }
+        let out = Vec.new<u32>()
+        while out.len() < DARWIN_MAX_SERVICES {
+            let s = DarwinOs.io_iterator_next(iterator)
+            if s == 0 { break }
+            out.push(s)
+        }
+        // The iterator also stops early when the registry changes under it.
+        if DarwinOs.io_iterator_is_valid(iterator) != 0 { return out }
+        darwin_release(out)
+    }
+    fail .Gone
+}
+
+priv fn darwin_release(services: Vec<u32>) needs { DarwinOs } {
+    if !(std.os.target() is .MacOs) { return }
+    for s in services { let _ = DarwinOs.io_object_release(s) }
+}
+
+priv fn darwin_read_gpu(service: u32) -> rv.core.Gpu needs { DarwinOs } {
+    if !(std.os.target() is .MacOs) { return darwin_gpu(.None, .None, .None) }
+    let model = darwin_model(service)
+    let stats = darwin_property(service, c"PerformanceStatistics")
+    if stats == 0 { return darwin_gpu(model, .None, .None) }
+    defer DarwinOs.cf_release(stats)
+    if DarwinOs.cf_get_type_id(stats) != DarwinOs.cf_dictionary_type() { return darwin_gpu(model, .None, .None) }
+    darwin_gpu(model, darwin_number(stats, c"Device Utilization %"), darwin_number(stats, c"In use system memory"))
+}
+
+/// A copied property of a service, or 0. The caller releases it.
+priv fn darwin_property(service: u32, name: std.ffi.CStr) -> u64 needs { DarwinOs } {
+    if !(std.os.target() is .MacOs) { return 0 }
+    let key = DarwinOs.cf_string_create(0, name, DARWIN_CF_UTF8)
+    if key == 0 { return 0 }
+    defer DarwinOs.cf_release(key)
+    DarwinOs.io_create_property(service, key, 0, 0)
+}
+
+/// The `model` text, or `None` for another type and for text over 255 bytes.
+priv fn darwin_model(service: u32) -> Option<str> needs { DarwinOs } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let value = darwin_property(service, c"model")
+    if value == 0 { return .None }
+    defer DarwinOs.cf_release(value)
+    if DarwinOs.cf_get_type_id(value) != DarwinOs.cf_string_type() { return .None }
+    let buf = std.bytes.Bytes.zeroed(256)
+    let view = buf.slice_mut(0, 256)
+    if DarwinOs.cf_string_get(value, mut view, 256, DARWIN_CF_UTF8) == 0 { return .None }
+    let end = std.bytes.find_byte(buf.view_of(), 0, 256, 0)
+    .Some(std.text.from_utf8_lossy(buf.view_of()[0..end]))
+}
+
+priv fn darwin_number(stats: u64, name: std.ffi.CStr) -> Option<i64> needs { DarwinOs } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let key = DarwinOs.cf_string_create(0, name, DARWIN_CF_UTF8)
+    if key == 0 { return .None }
+    defer DarwinOs.cf_release(key)
+    let number = DarwinOs.cf_dictionary_get(stats, key)
+    if number == 0 || DarwinOs.cf_get_type_id(number) != DarwinOs.cf_number_type() { return .None }
+    let value: i64 = 0
+    if DarwinOs.cf_number_get(number, DARWIN_CF_SINT64, mut value) == 0 { return .None }
+    .Some(value)
+}

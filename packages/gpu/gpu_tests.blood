@@ -1,9 +1,324 @@
 namespace rv.gpu
 
-test "stub is unsupported on every OS" {
+// Fixtures are made up. Offsets are written as literals, so a wrong constant in a decoder fails.
+
+fn put_wide(mut b: std.bytes.Bytes, at: u64, s: str) {
+    let units = std.utf16.utf8_to_utf16(s)
+    for i in 0..units.len() { b.put_u16_le(at + i * 2, units[i]) }
+}
+
+const BASE: u64 = 0x1_0000_1000
+
+/// A `PdhGetRawCounterArrayW` buffer at `BASE`: 48-byte items, then the names.
+fn raw_array(items: [(str, u32, u64)]) -> std.bytes.Bytes {
+    let size = items.len() * 48
+    for it in items { size += it.0.len() * 2 + 2 }
+    let b = std.bytes.Bytes.zeroed(size)
+    let text = items.len() * 48
+    for i in 0..items.len() {
+        b.put_u64_le(i * 48, BASE + text)
+        b.put_u32_le(i * 48 + 8, items[i].1)
+        // The time stamp, then the two values.
+        b.put_u64_le(i * 48 + 12, 0x7777_7777_7777_7777)
+        b.put_u64_le(i * 48 + 24, items[i].2)
+        b.put_u64_le(i * 48 + 32, 0x5555)
+        put_wide(mut b, text, items[i].0)
+        text += items[i].0.len() * 2 + 2
+    }
+    b
+}
+
+fn engine(pid: u64, low: str, eng: u64) -> str { "pid_${pid}_luid_0x00000000_0x${low}_phys_0_eng_${eng}_engtype_3D" }
+fn sample(name: str, value: u64) -> WinSample { WinSample { name: name.clone(), value } }
+
+test "a raw counter array gives names and first values" {
+    let b = raw_array([("one", 0, 11), ("three", 1, 33), ("bad", 0xC0000BBA, 44)])
+    let out = decode_raw_array(b.view_of(), 3, BASE)?
+    assert out == [sample("one", 11), sample("three", 33)]
+    assert decode_raw_array([], 0, BASE)?.len() == 0
+}
+
+test "a raw counter array that does not fit is malformed" {
+    let b = raw_array([("one", 0, 11), ("two", 0, 22)])
+    assert (try decode_raw_array(b.view_of()[0..95], 2, BASE)) is .Err(.Malformed)
+    // Name pointers before and after the buffer.
+    assert (try decode_raw_array(b.view_of(), 2, BASE + 1000)) is .Err(.Malformed)
+    assert (try decode_raw_array(b.view_of(), 2, BASE - 1000)) is .Err(.Malformed)
+    // The last name lost its NUL.
+    assert (try decode_raw_array(b.view_of()[0..b.len() - 2], 2, BASE)) is .Err(.Malformed)
+}
+
+test "a negative counter is left out" {
+    let b = raw_array([("one", 0, 0xFFFF_FFFF_FFFF_FFFF), ("two", 0, 5)])
+    assert decode_raw_array(b.view_of(), 2, BASE)? == [sample("two", 5)]
+}
+
+test "instance names give adapter, card and engine" {
+    let a = parse_instance("pid_4242_luid_0x0000000A_0x0000BEEF_phys_1_eng_12_engtype_VideoDecode") ?? WinInstance { luid: 0 }
+    assert a.luid == 0xA_0000_BEEF
+    assert a.phys == 1
+    assert a.engine == .Some(12)
+    let m = parse_instance("luid_0x00000000_0x0000beef_phys_0") ?? WinInstance { luid: 0 }
+    assert m.luid == 0xBEEF
+    assert m.engine is .None
+    for bad in ["", "_Total", "pid_1_eng_2", "luid_0x0", "luid_12_34_phys_0", "luid_0x0_0xZZ_phys_0", "luid_0x0_0x1_phys_x"] {
+        assert parse_instance(bad) is .None
+    }
+}
+
+test "load is the busiest engine, added up over processes" {
+    let first = [sample(engine(1, "A1", 0), 1_000), sample(engine(2, "A1", 0), 500), sample(engine(1, "A1", 3), 9_000_000), sample(engine(1, "B2", 0), 0)]
+    let second = [sample(engine(1, "A1", 0), 101_000), sample(engine(2, "A1", 0), 200_500), sample(engine(1, "A1", 3), 9_100_000), sample(engine(1, "B2", 0), 900_000)]
+    // 300,000 ticks of 100 ns are 30 ms, of 100 ms. Engine 3 has more time since boot and is less busy.
+    let r = busiest_engine(first, second, 0xA1, 100_000_000) ?? -1.0
+    assert r > 0.2999 && r < 0.3001
+    let other = busiest_engine(first, second, 0xB2, 100_000_000) ?? -1.0
+    assert other > 0.8999 && other < 0.9001
+}
+
+test "linked cards have separate engines" {
+    let a = "pid_1_luid_0x0_0xA1_phys_0_eng_0_engtype_3D"
+    let b = "pid_1_luid_0x0_0xA1_phys_1_eng_0_engtype_3D"
+    let r = busiest_engine([sample(a, 0), sample(b, 0)], [sample(a, 400_000), sample(b, 500_000)], 0xA1, 100_000_000) ?? -1.0
+    assert r > 0.4999 && r < 0.5001
+}
+
+test "processes that end, start or reuse a pid add nothing" {
+    let first = [sample(engine(1, "A1", 0), 100), sample(engine(2, "A1", 0), 5_000_000), sample(engine(3, "A1", 0), 7_000)]
+    // 2 ended, 3 is a new process with an old pid, 4 started.
+    let second = [sample(engine(1, "A1", 0), 100_100), sample(engine(3, "A1", 0), 10), sample(engine(4, "A1", 0), 8_000_000)]
+    let r = busiest_engine(first, second, 0xA1, 100_000_000) ?? -1.0
+    assert r > 0.0999 && r < 0.1001
+}
+
+test "an idle GPU is zero and an unknown one is not" {
+    let idle = [sample(engine(1, "A1", 0), 70)]
+    assert busiest_engine(idle, idle, 0xA1, 100_000_000) == .Some(0.0)
+    assert busiest_engine(idle, idle, 0xB2, 100_000_000) is .None
+    assert busiest_engine([], [], 0xA1, 100_000_000) is .None
+    assert busiest_engine(idle, idle, 0xA1, 0) is .None
+}
+
+test "load never passes one" {
+    let r = busiest_engine([sample(engine(1, "A1", 0), 0)], [sample(engine(1, "A1", 0), 1_100_000)], 0xA1, 100_000_000)
+    assert r == .Some(1.0)
+}
+
+test "memory in use is added over linked cards of one adapter" {
+    let s = [sample("luid_0x0_0xA1_phys_0", 100), sample("luid_0x0_0xA1_phys_1", 20), sample("luid_0x0_0xB2_phys_0", 7)]
+    assert dedicated_in_use(s, 0xA1) == .Some(120)
+    assert dedicated_in_use(s, 0xB2) == .Some(7)
+    assert dedicated_in_use(s, 0xC3) is .None
+}
+
+test "adapters are twenty bytes with the luid at four" {
+    let b = std.bytes.Bytes.zeroed(40)
+    b.put_u32_le(0, 0x40000000)
+    b.put_u32_le(4, 0xBEEF)
+    b.put_u32_le(8, 0xA)
+    b.put_u32_le(12, 4)
+    b.put_u32_le(20, 0x40000040)
+    b.put_u32_le(24, 0xCAFE)
+    assert decode_adapters(b.view_of())? == [WinAdapter { handle: 0x40000000, luid: 0xA_0000_BEEF }, WinAdapter { handle: 0x40000040, luid: 0xCAFE }]
+    assert (try decode_adapters(b.view_of()[0..39])) is .Err(.Malformed)
+}
+
+test "software and virtual adapters are not GPUs" {
+    // Render, display, post device and hybrid discrete, as a graphics card reports.
+    assert is_hardware_gpu(0x31B)
+    // Microsoft Basic Render Driver: render and software.
+    assert !is_hardware_gpu(0x105)
+    assert !is_hardware_gpu(0x41)
+    // Display only.
+    assert !is_hardware_gpu(0x02)
+    assert !is_hardware_gpu(0)
+}
+
+test "an adapter name stops at its NUL and must have one" {
+    let b = std.bytes.Bytes.zeroed(2080)
+    put_wide(mut b, 0, "Example GPU 1 ")
+    put_wide(mut b, 520, "BIOS")
+    assert decode_adapter_name(b.view_of()) == .Some("Example GPU 1")
+    assert decode_adapter_name(std.bytes.Bytes.zeroed(2080).view_of()) is .None
+    assert decode_adapter_name(b.view_of()[0..520]) is .None
+    let full = std.bytes.Bytes.zeroed(2080)
+    for i in 0..260u64 { full.put_u16_le(i * 2, 65) }
+    assert decode_adapter_name(full.view_of()) is .None
+}
+
+test "dedicated memory is the first size and zero is not a size" {
+    let b = std.bytes.Bytes.zeroed(24)
+    b.put_u64_le(8, 5)
+    b.put_u64_le(16, 9)
+    assert decode_dedicated_size(b.view_of()) is .None
+    b.put_u64_le(0, 8_589_934_592)
+    assert decode_dedicated_size(b.view_of()) == .Some(8_589_934_592)
+    assert decode_dedicated_size(b.view_of()[0..16]) is .None
+}
+
+test "temperature is in tenths and zero is not a reading" {
+    let b = std.bytes.Bytes.zeroed(64)
+    // Fan speed, power in tenths of a percent, and the power state after it.
+    b.put_u32_le(48, 1200)
+    b.put_u32_le(52, 93)
+    b.put_u32_le(60, 1)
+    assert decode_temperature(b.view_of()) is .None
+    b.put_u32_le(56, 463)
+    assert decode_temperature(b.view_of()) == .Some(46.3)
+    b.put_u32_le(56, 0xFFFFFFFF)
+    assert decode_temperature(b.view_of()) is .None
+    assert decode_temperature([]) is .None
+}
+
+test "a rejected call keeps its reason" {
+    assert win_status(0xC0000022) is .Denied
+    assert win_status(0xC00002B6) is .Gone
+    assert win_status(0xC000000D) is .Unsupported
+    assert win_status(0xC0000001) == .Os { code: -1073741823 }
+}
+
+test "equal names get an index and no GPU is not a reading" {
+    let gpus = [rv.core.Gpu { name: "A" }, rv.core.Gpu { name: "B" }, rv.core.Gpu { name: "A" }, rv.core.Gpu { name: "A #1" }].to_vec()
+    let names = [g.name.clone() for g in reading_of(5, move gpus)?.gpus]
+    assert names == ["A #2", "B", "A #3", "A #1"]
+    assert (try reading_of(5, [])) is .Err(.Unsupported)
+}
+
+fn seed(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+fn seed_card(card: str, vendor: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/sys/class/drm/${card}/device/power")?
+    std.sys.Fs.make_dir_all("/sys/class/drm/${card}/device/hwmon/hwmon4")?
+    let d = "/sys/class/drm/${card}/device"
+    seed("${d}/vendor", vendor)?
+    seed("${d}/device", "0x73bf\n")?
+    seed("${d}/power/runtime_status", "active\n")?
+    seed("${d}/gpu_busy_percent", "37\n")?
+    seed("${d}/mem_info_vram_used", "1048576\n")?
+    seed("${d}/mem_info_vram_total", "17163091968\n")?
+    seed("${d}/hwmon/hwmon4/temp1_input", "51500\n")?
+    seed("${d}/hwmon/hwmon4/power1_average", "42500000\n")?
+}
+
+test "a linux scan reads every amdgpu field" {
+    provide { std.sys.MemFs } {
+        seed_card("card1", "0x1002\n")?
+        seed_card("card0", "0x10de\n")?
+        std.sys.Fs.make_dir_all("/sys/class/drm/card1-DP-1")?
+        std.sys.Fs.make_dir_all("/sys/class/drm/renderD128")?
+        let r = linux_scan()?
+        assert r.taken_ns > 0
+        assert r.gpus == [rv.core.Gpu { name: "AMD GPU 73bf", load: .Some(.Ratio(0.37)), memory_used: .Some(1_048_576), memory_total: .Some(17_163_091_968), celsius: .Some(51.5), watts: .Some(42.5) }]
+    }
+}
+
+test "a missing linux file is one missing field" {
+    provide { std.sys.MemFs } {
+        seed_card("card0", "0x1002\n")?
+        let d = "/sys/class/drm/card0/device"
+        seed("${d}/product_name", "Example Card\n")?
+        seed("${d}/mem_info_vram_used", "")?
+        std.sys.Fs.remove("${d}/gpu_busy_percent")?
+        std.sys.Fs.remove("${d}/hwmon/hwmon4/power1_average")?
+        seed("${d}/hwmon/hwmon4/power1_input", "9000000\n")?
+        let r = linux_scan()?
+        assert r.gpus == [rv.core.Gpu { name: "Example Card", memory_total: .Some(17_163_091_968), celsius: .Some(51.5), watts: .Some(9.0) }]
+    }
+}
+
+test "a sleeping linux card is not woken" {
+    provide { std.sys.MemFs } {
+        seed_card("card0", "0x1002\n")?
+        seed("/sys/class/drm/card0/device/power/runtime_status", "suspended\n")?
+        let r = linux_scan()?
+        assert r.gpus.len() == 1
+        assert r.gpus[0].load is .None
+        assert r.gpus[0].celsius is .None
+        assert r.gpus[0].watts is .None
+        assert r.gpus[0].memory_total is .Some(_)
+    }
+}
+
+test "two equal linux cards keep the order of their numbers" {
+    provide { std.sys.MemFs } {
+        seed_card("card10", "0x1002\n")?
+        seed_card("card2", "0x1002\n")?
+        seed("/sys/class/drm/card2/device/gpu_busy_percent", "2\n")?
+        let r = linux_scan()?
+        assert r.gpus[0].name == "AMD GPU 73bf #1"
+        assert r.gpus[0].load == .Some(.Ratio(0.02))
+        assert r.gpus[1].name == "AMD GPU 73bf #2"
+    }
+}
+
+test "linux without an amdgpu card is unsupported" {
+    provide { std.sys.MemFs } { assert (try linux_scan()) is .Err(.Unsupported) }
+    provide { std.sys.MemFs } {
+        seed_card("card0", "0x10de\n")?
+        assert (try linux_scan()) is .Err(.Unsupported)
+        // An AMD card under the old driver has only its ids.
+        std.sys.Fs.make_dir_all("/sys/class/drm/card1/device")?
+        seed("/sys/class/drm/card1/device/vendor", "0x1002\n")?
+        assert (try linux_scan()) is .Err(.Unsupported)
+    }
+}
+
+test "linux numbers are strict" {
+    assert card_number("card12") == .Some(12)
+    for bad in ["card", "card0-HDMI-A-1", "renderD128", "xcard1"] { assert card_number(bad) is .None }
+    assert decode_percent(.Some("0")) == .Some(0.0)
+    assert decode_percent(.Some("100")) == .Some(1.0)
+    for bad in ["101", "", "-1", "12 %"] { assert decode_percent(.Some(bad.clone())) is .None }
+    assert decode_percent(.None) is .None
+    assert decode_thousandths(.Some("-1500")) == .Some(-1.5)
+    assert decode_thousandths(.Some("-")) is .None
+    assert decode_microwatts(.Some("1500000")) == .Some(1.5)
+    assert decode_count(.Some("12345678901234567890")) is .None
+}
+
+test "macos values out of range are not readings" {
+    let g = darwin_gpu(.Some("Example M1 "), .Some(42), .Some(1024))
+    assert g == rv.core.Gpu { name: "Example M1", load: .Some(.Ratio(0.42)), memory_used: .Some(1024) }
+    assert darwin_gpu(.None, .None, .None) == rv.core.Gpu { name: "GPU" }
+    assert darwin_gpu(.Some(" "), .Some(101), .Some(-1)) == rv.core.Gpu { name: "GPU" }
+    assert darwin_gpu(.None, .Some(-1), .None).load is .None
+    assert darwin_gpu(.None, .Some(0), .None).load == .Some(.Ratio(0.0))
+}
+
+@target(os: "windows")
+test "windows live readings keep their names, or say why there is none" {
     provide { std.sys.Fs.Empty, rv.gpu.Live } {
-        // The stub never reads anything: every OS answers `.Unsupported`, never a fake value.
-        let err: Option<rv.core.CollectError> = try { let _ = rv.core.Gpus.read()?; .None } catch { e => .Some(e) }
-        assert err is .Some(.Unsupported)
+        let first = match try rv.core.Gpus.read() {
+            .Ok(r) => r,
+            // A PC with no graphics hardware, such as a virtual machine.
+            .Err(e) => { assert e is .Unsupported; return },
+        }
+        let second = rv.core.Gpus.read()?
+        assert first.gpus.len() >= 1
+        assert second.taken_ns > first.taken_ns
+        assert [g.name.clone() for g in first.gpus] == [g.name.clone() for g in second.gpus]
+        for g in second.gpus {
+            assert g.watts is .None
+            if g.load is .Some(.Ratio(r)) { assert r >= 0.0 && r <= 1.0 }
+            if g.memory_used is .Some(_) { assert g.memory_total is .Some(_) }
+        }
+    }
+}
+
+@target(os: "windows")
+test "windows takes an unknown counter and a closed adapter as errors" {
+    provide { WinOs } {
+        let query: u64 = 0
+        pdh_ok(WinOs.pdh_open(0, 0, mut query))?
+        assert (try win_counter(query, "\\No Such Object(*)\\No Such Counter")) is .Err(.Os { .. })
+        let _ = WinOs.pdh_close(query)
+        assert (try win_query(0, 15, 4)) is .Err(_)
+        assert win_field(0, 62, 64).len() == 0
+        // No such adapter: there is no reading for it, not a zero.
+        let c = win_counters([0xDEAD_0000_0001])?
+        assert c.load == [Option<f32>.None]
+        assert c.memory == [Option<u64>.None]
     }
 }

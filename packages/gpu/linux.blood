@@ -1,0 +1,149 @@
+/// AMD GPUs on Linux, from the files the `amdgpu` kernel driver keeps in
+/// `/sys/class/drm/card<N>/device`. Units and names are from the kernel source, v6.12:
+///
+/// - `gpu_busy_percent` (`drivers/gpu/drm/amd/pm/amdgpu_pm.c`): 0 to 100, one gauge.
+/// - `mem_info_vram_total`, `mem_info_vram_used` (`drivers/gpu/drm/amd/amdgpu/amdgpu_vram_mgr.c`):
+///   bytes.
+/// - `hwmon/hwmon<N>/temp1_input` (`amdgpu_pm.c`): edge temperature in thousandths of a degree.
+/// - `hwmon/hwmon<N>/power1_average`, or `power1_input` where the driver has no average
+///   (`amdgpu_pm.c`): microwatts. On a processor with built-in graphics this includes the CPU.
+///
+/// Reading load or a sensor resumes a sleeping card (`pm_runtime_get_sync` in `amdgpu_pm.c`). A
+/// card whose `power/runtime_status` is `suspended` therefore reports only its memory.
+///
+/// NVIDIA needs `libnvidia-ml.so.1` loaded at run time, which a library layer cannot do (see the
+/// README), and Intel has no such files. A machine with only those is `.Unsupported`.
+namespace rv.gpu
+
+priv const DRM_DIR: str = "/sys/class/drm"
+priv const PCI_VENDOR_AMD: u64 = 0x1002
+
+priv struct LinuxCard { number: u64, dir: str }
+
+priv fn read_linux() -> rv.core.GpuReading needs { std.sys.Fs } fails { rv.core.CollectError } {
+    if !(std.os.target() is .Linux) { fail .Unsupported }
+    linux_scan()?
+}
+
+/// The whole reading. It has no OS guard, so tests run it over files in memory.
+priv fn linux_scan() -> rv.core.GpuReading needs { std.sys.Fs } fails { rv.core.CollectError } {
+    let cards = linux_amd_cards()?
+    let awake = [linux_text("${c.dir}/power/runtime_status") != .Some("suspended") for c in cards]
+    let loads = Vec.new<Option<f32>>()
+    for i in 0..cards.len() {
+        loads.push(if awake[i] { decode_percent(linux_text("${cards[i].dir}/gpu_busy_percent")) } else { .None })
+    }
+    let taken = std.perf.now_ns()
+    let gpus = Vec.new<rv.core.Gpu>()
+    for i in 0..cards.len() {
+        let dir = cards[i].dir.clone()
+        let gpu = rv.core.Gpu {
+            name: linux_name(dir)
+            load: match loads[i] { .Some(ratio) => .Some(.Ratio(ratio)), .None => .None }
+            memory_used: decode_count(linux_text("${dir}/mem_info_vram_used"))
+            memory_total: decode_count(linux_text("${dir}/mem_info_vram_total"))
+        }
+        if awake[i] && linux_hwmon(dir) is .Some(sensors) {
+            gpu.celsius = decode_thousandths(linux_text("${sensors}/temp1_input"))
+            gpu.watts = decode_microwatts(linux_text("${sensors}/power1_average"))
+            if gpu.watts is .None { gpu.watts = decode_microwatts(linux_text("${sensors}/power1_input")) }
+        }
+        // The older `radeon` driver has none of these files.
+        if gpu.load is .None && gpu.memory_total is .None && gpu.celsius is .None && gpu.watts is .None { continue }
+        gpus.push(move gpu)
+    }
+    reading_of(taken, move gpus)?
+}
+
+/// AMD cards by card number, which does not change while the driver is loaded.
+priv fn linux_amd_cards() -> Vec<LinuxCard> needs { std.sys.Fs } fails { rv.core.CollectError } {
+    let entries = try { std.sys.Fs.list(DRM_DIR)? } catch { e => fail io_to_collect(e) }
+    let out = Vec.new<LinuxCard>()
+    for e in entries {
+        let .Some(number) = card_number(e.name) else { continue }
+        let dir = "${DRM_DIR}/${e.name}/device"
+        if decode_hex(linux_text("${dir}/vendor")) != .Some(PCI_VENDOR_AMD) { continue }
+        out.push(LinuxCard { number, dir })
+    }
+    out.sort_by(|a, b| a.number.cmp(b.number))
+    out
+}
+
+/// `card0` is a card. `card0-HDMI-A-1` is one of its outputs and `renderD128` its second node.
+pub fn card_number(name: str) -> Option<u64> {
+    if !name.starts_with("card") { return .None }
+    decimal(name[4..name.len()])
+}
+
+/// The product name when the card stores one, else the PCI device id. Neither is a serial number.
+priv fn linux_name(dir: str) -> str needs { std.sys.Fs } {
+    if linux_text("${dir}/product_name") is .Some(name) && !name.is_empty() { return name.clone() }
+    if linux_text("${dir}/device") is .Some(id) && id.starts_with("0x") { return "AMD GPU ${id[2..id.len()]}" }
+    "AMD GPU"
+}
+
+priv fn linux_hwmon(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list("${dir}/hwmon")? } catch { std.sys.IoError { .. } => return .None }
+    for e in entries {
+        if e.name.starts_with("hwmon") { return .Some("${dir}/hwmon/${e.name}") }
+    }
+    .None
+}
+
+/// One sysfs value without its newline. A file that is missing or cannot be read is `None`: each
+/// one is a separate field of the reading.
+priv fn linux_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .None }
+    .Some(std.text.from_utf8_lossy(raw.view_of()).trim().clone())
+}
+
+/// 0 to 100 as a ratio. The driver has no reading above 100.
+pub fn decode_percent(text: Option<str>) -> Option<f32> {
+    let n = decimal(text?)?
+    if n > 100 { .None } else { .Some(n.to_f32() / 100.0) }
+}
+
+/// A whole number of bytes.
+pub fn decode_count(text: Option<str>) -> Option<u64> { decimal(text?) }
+
+/// Thousandths of a degree Celsius, which can be below zero.
+pub fn decode_thousandths(text: Option<str>) -> Option<f32> {
+    let s = text?
+    let below = s.starts_with("-")
+    let n = decimal(if below { s[1..s.len()] } else { s[0..s.len()] })?.to_f64() / 1000.0
+    .Some((if below { -n } else { n }).to_f32())
+}
+
+pub fn decode_microwatts(text: Option<str>) -> Option<f32> {
+    let n = decimal(text?)?
+    .Some((n.to_f64() / 1_000_000.0).to_f32())
+}
+
+/// `0x1002`, the form of the PCI id files.
+priv fn decode_hex(text: Option<str>) -> Option<u64> {
+    let v = hex_u32(text?)?
+    .Some(v.to_u64())
+}
+
+/// Decimal digits and nothing else, up to 18 of them.
+priv fn decimal(s: str) -> Option<u64> {
+    if s.len() == 0 || s.len() > 18 { return .None }
+    let v: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return .None }
+        v = v * 10 + (c - '0').to_u64()
+    }
+    .Some(v)
+}
+
+/// A failed listing. Only a missing folder is `.Unsupported`; kinds without an errno use -1.
+priv fn io_to_collect(e: std.sys.IoError) -> rv.core.CollectError {
+    match e.kind {
+        .NotFound => .Unsupported,
+        .Denied | .NotPermitted => .Denied,
+        .Invalid | .UnexpectedEof => .Malformed,
+        .Other { code } => .Os { code: code.to_i64() },
+        _ => .Os { code: -1 },
+    }
+}

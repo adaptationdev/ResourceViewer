@@ -1,9 +1,42 @@
 /// `rv.gpu`: GPU load, memory, temperature and power where the driver allows it.
-/// F00 ships the stub; F10 (docs/plan/features/F10-gpu.md) fills in the readers.
+/// Readers: Windows PDH `GPU Engine` counters and the `D3DKMT` adapter queries, Linux amdgpu
+/// sysfs, macOS IOKit `IOAccelerator`. Decoders are pure functions over bytes.
 Package {
     name: "rv.gpu"
     version: "0.1.0"
     caps: [.Fs]
     deps: [Dep { name: "rv.core" }]
-    ffi: Ffi { symbols: [] }
+    ffi: Ffi {
+        symbols: [
+            "CFDictionaryGetTypeID",
+            "CFDictionaryGetValue",
+            "CFGetTypeID",
+            "CFNumberGetTypeID",
+            "CFNumberGetValue",
+            "CFRelease",
+            "CFStringCreateWithCString",
+            "CFStringGetCString",
+            "CFStringGetTypeID",
+            "D3DKMTCloseAdapter",
+            "D3DKMTEnumAdapters2",
+            "D3DKMTQueryAdapterInfo",
+            "IOIteratorIsValid",
+            "IOIteratorNext",
+            "IOObjectRelease",
+            "IORegistryEntryCreateCFProperty",
+            "IOServiceGetMatchingServices",
+            "IOServiceMatching",
+            "LocalAlloc",
+            "LocalFree",
+            "PdhAddEnglishCounterW",
+            "PdhCloseQuery",
+            "PdhCollectQueryData",
+            "PdhGetRawCounterArrayW",
+            "PdhOpenQueryW",
+            "Sleep",
+            "memcpy",
+        ]
+        windows: Link { libs: ["pdh", "gdi32"] }
+        macos: Link { frameworks: ["IOKit", "CoreFoundation"] }
+    }
 }

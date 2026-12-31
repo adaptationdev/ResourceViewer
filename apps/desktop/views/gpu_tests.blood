@@ -1,0 +1,225 @@
+namespace rv.desktop.views.gpu
+
+const SECOND: u64 = 1_000_000_000
+
+struct Page { app: rv.desktop.Shared, store: rv.sampler.Store }
+
+fn page() -> Page { Page { app: rv.desktop.Shared {}, store: rv.sampler.Store.new() } }
+
+fn draw_page(p: Page, mut v: ui.View<Msg>) { draw(State {}, p.app, p.store, mut v) }
+
+fn full(name: str, ratio: f32) -> rv.core.Gpu {
+    rv.core.Gpu {
+        name: name.clone()
+        load: .Some(.Ratio(ratio))
+        memory_used: .Some(3_221_225_472)
+        memory_total: .Some(12_884_901_888)
+        celsius: .Some(46.3)
+        watts: .Some(15.9)
+    }
+}
+
+fn feed(mut p: Page, at_s: u64, move gpus: Vec<rv.core.Gpu>) {
+    rv.sampler.Store.apply(mut p.store, .Gpus(rv.core.GpuReading { taken_ns: at_s * SECOND, gpus }), at_s * SECOND)
+}
+
+fn scene(p: Page, w: f32, h: f32) -> ui.Scene<Msg> {
+    let s = ui.Scene.new<Msg>(w, h)
+    let sh = ui.FakeShell {}
+    let _ = s.step_with(p, mut sh, ui.OutlineText {}, draw_page)
+    s
+}
+
+fn root() -> ui.Id { ui.key("page").child("body") }
+fn section(i: u64) -> ui.Id { root().child("gpu${i}") }
+fn card(i: u64, name: str, part: str) -> ui.Id { section(i).child("cards").child(name).child(part) }
+fn busy(ns: u64) -> rv.core.Gpu { rv.core.Gpu { name: "Counter", load: .Some(.BusyNs(ns)) } }
+fn row(s: ui.Scene<Msg>, name: str) -> f32 { s.slab.shown.presented[s.slab.shown.find(card(0, name, "value")) ?? 999999].y }
+fn shown(s: ui.Scene<Msg>, id: ui.Id) -> bool { (s.slab.shown.find(id) ?? 999999) < s.slab.shown.presented.len() }
+
+test "loading, unavailable and stale are said in words" {
+    let p = page()
+    let w = scene(p, 800.0, 560.0)
+    assert w.a11y.speak(root().child("header").child("title")).contains("GPU")
+    assert w.a11y.speak(root().child("header").child("title")).contains("heading")
+    assert w.a11y.speak(root().child("state").child("label")).contains("Loading")
+
+    rv.sampler.Store.apply(mut p.store, .Failed { metric: .Gpus, error: .Unsupported }, SECOND)
+    let w = scene(p, 800.0, 560.0)
+    assert w.a11y.speak(root().child("state").child("content").child("title")).contains("Not available")
+    assert w.a11y.speak(root().child("state").child("content").child("message")).contains("Unsupported")
+
+    feed(mut p, 2, [full("Example", 0.5)])
+    rv.sampler.Store.tick(mut p.store, 20 * SECOND)
+    let w = scene(p, 800.0, 560.0)
+    assert w.a11y.speak(root().child("state").child("content").child("title")).contains("Stale")
+    assert !shown(w, card(0, "load", "value"))
+}
+
+test "a reading without a GPU is not shown as a value" {
+    let p = page()
+    feed(mut p, 1, [])
+    let w = scene(p, 800.0, 560.0)
+    assert w.a11y.speak(root().child("state").child("content").child("title")).contains("Not available")
+}
+
+test "a full reading shows every field with its unit" {
+    let p = page()
+    feed(mut p, 1, [full("Example", 0.42)])
+    let w = scene(p, 800.0, 560.0)
+    assert w.a11y.speak(section(0).child("name")).contains("Example")
+    assert w.a11y.speak(card(0, "load", "value")).contains("42%")
+    assert w.a11y.speak(card(0, "memory", "value")).contains("3.0 GiB")
+    assert w.a11y.speak(card(0, "memory", "secondary")).contains("25% of 12.0 GiB")
+    assert w.a11y.speak(card(0, "temperature", "value")).contains("46.3 ")
+    // `speak` writes every byte that is not ASCII as "?", so the unit is checked on the card.
+    assert temperature_card(.Some(46.3)).value == "46.3 °C"
+    assert w.a11y.speak(card(0, "power", "value")).contains("15.9 W")
+    let chart = section(0).child("chart")
+    assert w.a11y.speak(chart.child("readout").child("now")).contains("42%")
+    assert w.a11y.speak(chart.child("body").child("axis").child("hi")).contains("100%")
+}
+
+test "each missing field is said to be missing and never zero" {
+    let p = page()
+    feed(mut p, 1, [rv.core.Gpu { name: "Bare" }])
+    let w = scene(p, 800.0, 560.0)
+    for name in ["load", "memory", "temperature", "power"] {
+        let value = w.a11y.speak(card(0, name, "value"))
+        assert value.contains("Not available")
+        assert !value.contains("0")
+        assert w.a11y.speak(card(0, name, "secondary")).contains("reports no")
+    }
+    assert w.a11y.speak(section(0).child("no_chart")).contains("reports no load")
+    assert !shown(w, section(0).child("chart").child("readout").child("now"))
+}
+
+test "a cumulative counter has no load before its second reading" {
+    let p = page()
+    feed(mut p, 1, [busy(0)])
+    let w = scene(p, 800.0, 560.0)
+    assert w.a11y.speak(card(0, "load", "value")).contains("No reading")
+    feed(mut p, 3, [busy(500_000_000)])
+    let w = scene(p, 800.0, 560.0)
+    assert w.a11y.speak(card(0, "load", "value")).contains("25%")
+}
+
+test "memory says which half is known" {
+    let some = memory_card(.Some(1024), .None)
+    assert some.value == "1.0 KiB"
+    assert some.secondary.contains("does not report a total")
+    let size = memory_card(.None, .Some(2048))
+    assert size.value == "Not available"
+    assert size.secondary.contains("2.0 KiB")
+    assert !memory_card(.Some(0), .Some(0)).secondary.contains("%")
+}
+
+test "the header names the shared range and what is recorded of it" {
+    let p = page()
+    p.app.chart_minutes = 5
+    for i in 1..31u64 { feed(mut p, i * 2, [full("Example", 0.5)]) }
+    let w = scene(p, 800.0, 560.0)
+    // 30 readings, one every two seconds.
+    let said = w.a11y.speak(root().child("header").child("note"))
+    assert said.contains("Recorded: 1 m of 5 m")
+}
+
+test "a missed reading stays a gap in the chart" {
+    let p = page()
+    for i in 1..11u64 {
+        let gpu = full("Example", 0.5)
+        if i == 5 { gpu.load = .None }
+        feed(mut p, i * 2, [gpu])
+    }
+    let points = load_points(p.store, "Example", 1)
+    assert points.len() == 10
+    assert points[4] is .None
+    assert points[5] == .Some(0.5)
+    // The chart stays while the load is missing for a moment.
+    let gone = full("Example", 0.5)
+    gone.load = .None
+    feed(mut p, 22, [gone])
+    let w = scene(p, 800.0, 560.0)
+    assert w.a11y.speak(card(0, "load", "value")).contains("Not available")
+    assert shown(w, section(0).child("chart").child("readout").child("now"))
+}
+
+/// Strokes in every canvas of the page: three grid lines, and one line between two samples.
+fn strokes(s: ui.Scene<Msg>) -> u32 {
+    let n: u32 = 0
+    for c in s.slab.v.decl.canvases { n += c.to - c.from }
+    n
+}
+
+test "the chart draws the samples of the range and no more" {
+    let p = page()
+    for i in 1..41u64 { feed(mut p, i * 2, [full("Example", 0.5)]) }
+    assert strokes(scene(p, 800.0, 560.0)) == 3 + 29
+    p.app.chart_minutes = 5
+    assert strokes(scene(p, 800.0, 560.0)) == 3 + 39
+}
+
+test "every GPU keeps its own load" {
+    let p = page()
+    feed(mut p, 1, [full("One", 0.1), full("Two", 0.9)])
+    let w = scene(p, 1400.0, 900.0)
+    assert w.a11y.speak(card(0, "load", "value")).contains("10%")
+    assert w.a11y.speak(card(1, "load", "value")).contains("90%")
+    // Four cards in one row on a wide window, two on a narrow one.
+    assert row(w, "load") == row(w, "power")
+    let narrow = scene(p, 800.0, 560.0)
+    assert row(narrow, "load") == row(narrow, "memory")
+    assert row(narrow, "load") < row(narrow, "power")
+}
+
+fn shell_on(mut s: rv.desktop.State, move msg: rv.desktop.Msg, move cmds: ui.Cmds<rv.desktop.Msg>) -> ui.Cmds<rv.desktop.Msg> {
+    rv.desktop.on(mut s, move msg, mut cmds)
+    cmds
+}
+
+fn page_list() -> ui.Id { ui.key("root").child("content").child("gpu").child("page").child("body") }
+fn top(w: ui.Scene<rv.desktop.Msg>, i: u64) -> f32 { w.slab.shown.presented[w.slab.shown.find(page_list().child("gpu${i}").child("name")) ?? 999999].y }
+
+test "the keyboard reaches every GPU from the sidebar" {
+    let app = rv.desktop.State.new()
+    let gpus = [full("One", 0.1), full("Two", 0.9)].to_vec()
+    rv.sampler.Store.apply(mut app.store, .Gpus(rv.core.GpuReading { taken_ns: SECOND, gpus }), SECOND)
+    let w = ui.Scene.new<rv.desktop.Msg>(800.0, 560.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, rv.desktop.draw)
+    // Ctrl+6 opens the page and leaves focus on its sidebar entry.
+    w.input_with(mut app, .Key { key: .Char { ch: 54 }, mods: ui.Mods { ctrl: true } }, rv.desktop.draw, shell_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, rv.desktop.draw)
+    let list = page_list()
+    assert w.focus_visible()
+    assert top(w, 0) < top(w, 1)
+    w.input_with(mut app, .Key { key: .PageDown }, rv.desktop.draw, shell_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, rv.desktop.draw)
+    assert app.gpu.first == 1
+    assert top(w, 1) < top(w, 0)
+    assert w.a11y.speak(list.child("gpu1").child("cards").child("load").child("value")).contains("90%")
+    w.input_with(mut app, .Key { key: .PageDown }, rv.desktop.draw, shell_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, rv.desktop.draw)
+    assert top(w, 0) < top(w, 1)
+    w.input_with(mut app, .Key { key: .PageUp }, rv.desktop.draw, shell_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, rv.desktop.draw)
+    assert top(w, 1) < top(w, 0)
+    // One of the cards goes away: the page still starts with one that exists.
+    rv.sampler.Store.apply(mut app.store, .Gpus(rv.core.GpuReading { taken_ns: 3 * SECOND, gpus: [full("One", 0.1)] }), 3 * SECOND)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, rv.desktop.draw)
+    assert w.a11y.speak(list.child("gpu0").child("name")).contains("One")
+}
+
+test "the range picker changes the shared range" {
+    let app = rv.desktop.State.new()
+    app.shared.page = .Gpu
+    rv.sampler.Store.apply(mut app.store, .Gpus(rv.core.GpuReading { taken_ns: SECOND, gpus: [full("One", 0.1)] }), SECOND)
+    let w = ui.Scene.new<rv.desktop.Msg>(800.0, 560.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, rv.desktop.draw)
+    ui.dispatch_with(mut w, mut app, .Gpu(.Range(10)), rv.desktop.draw, shell_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, rv.desktop.draw)
+    assert app.shared.chart_minutes == 10
+    let pick = page_list().child("header").child("range").child("m10").child(rv.widgets.ACTION)
+    assert w.a11y.speak(pick).contains("Chart range 10 minutes")
+}

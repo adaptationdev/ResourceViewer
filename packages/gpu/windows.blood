@@ -1,0 +1,456 @@
+/// Windows GPU readings from two system libraries that every supported Windows has.
+///
+/// PDH (`pdh.dll`): `\GPU Engine(*)\Running Time` gives load, and
+/// `\GPU Adapter Memory(*)\Dedicated Usage` gives memory in use. The names are the English ones,
+/// so they work on any display language. Engine instances are per process, for example
+/// `pid_8_luid_0x00000000_0x0000ABCD_phys_0_eng_3_engtype_Copy`, and the value is that process's
+/// time on that engine in 100 ns units.
+///
+/// Load is the busiest engine, as in Task Manager, over `WIN_WINDOW_MS` inside one read. A
+/// cumulative `BusyNs` cannot be right here: the sum over processes falls each time a process
+/// exits, and the engine with the most time since boot is not the busiest one now.
+///
+/// D3DKMT (`gdi32.dll`): the adapter list, its name, whether it is software, its memory size
+/// and its temperature. Structures, sizes and constants are from `shared/d3dkmthk.h` in Windows
+/// SDK 10.0.26100.0, measured with `sizeof` and `offsetof` on x64. That header guards
+/// `D3DKMTEnumAdapters2` and `KMTQAITYPE_ADAPTERTYPE` with Windows 8, and
+/// `KMTQAITYPE_ADAPTERPERFDATA` with WDDM 2.4 (Windows 10 version 1803).
+/// `KMTQAITYPE_GETSEGMENTSIZE` and `KMTQAITYPE_ADAPTERREGISTRYINFO` have no guard. PDH has the
+/// GPU counters since Windows 10 version 1709. A query that an older system or a driver rejects
+/// leaves only its own field `None`.
+///
+/// The driver reports power as a share of the card's limit, not in watts, so `watts` is `None`.
+namespace rv.gpu
+
+/// How long one read watches the engines. Windows books engine time in bursts tens of
+/// milliseconds apart, so a shorter window scatters more. A longer one delays closing the app,
+/// which has one second. The wait is a plain `Sleep`, which holds one pool thread:
+/// `std.sys.Clock` would need the `.Clock` capability in every app manifest.
+priv const WIN_WINDOW_MS: u32 = 500
+
+/// `sizeof(D3DKMT_ADAPTERINFO)` and its fields.
+priv const WIN_ADAPTER_BYTES: u64 = 20
+priv const WIN_ADAPTER_OFF_HANDLE: u64 = 0
+priv const WIN_ADAPTER_OFF_LUID: u64 = 4
+/// Slots offered to `D3DKMTEnumAdapters2`, and the most it may ask for.
+priv const WIN_ADAPTER_SLOTS: u64 = 32
+priv const WIN_ADAPTER_MAX: u64 = 1024
+priv const WIN_STATUS_BUFFER_TOO_SMALL: u32 = 0xC0000023
+
+/// `KMTQUERYADAPTERINFOTYPE`, each with the size of its structure.
+priv const WIN_QUERY_SEGMENTS: u32 = 3
+priv const WIN_SEGMENTS_BYTES: u64 = 24
+priv const WIN_QUERY_REGISTRY: u32 = 8
+/// Four `WCHAR[MAX_PATH]`. The first is `AdapterString`.
+priv const WIN_REGISTRY_BYTES: u64 = 2080
+priv const WIN_NAME_BYTES: u64 = 520
+priv const WIN_QUERY_TYPE: u32 = 15
+priv const WIN_TYPE_BYTES: u64 = 4
+priv const WIN_QUERY_PERF: u32 = 62
+priv const WIN_PERF_BYTES: u64 = 64
+/// `D3DKMT_ADAPTER_PERFDATA.Temperature`, in tenths of a degree Celsius.
+priv const WIN_PERF_OFF_TEMPERATURE: u64 = 56
+/// `D3DKMT_ADAPTERTYPE` bits.
+priv const WIN_TYPE_RENDER: u32 = 0x01
+priv const WIN_TYPE_SOFTWARE: u32 = 0x04
+priv const WIN_TYPE_INDIRECT_DISPLAY: u32 = 0x40
+
+/// `PDH_RAW_COUNTER_ITEM_W` in `um/pdh.h`: the name pointer, then `PDH_RAW_COUNTER`.
+priv const PDH_ITEM_BYTES: u64 = 48
+priv const PDH_ITEM_OFF_NAME: u64 = 0
+priv const PDH_ITEM_OFF_STATUS: u64 = 8
+priv const PDH_ITEM_OFF_FIRST: u64 = 24
+/// `um/pdhmsg.h`.
+priv const PDH_MORE_DATA: u32 = 0x800007D2
+/// `PDH_CSTATUS_VALID_DATA` is 0 and `PDH_CSTATUS_NEW_DATA` is 1.
+priv const PDH_CSTATUS_NEW_DATA: u32 = 1
+/// A larger array is refused. A normal desktop needs about 120 KB.
+priv const PDH_MAX_BYTES: u32 = 67_108_864
+/// `LMEM_FIXED | LMEM_ZEROINIT`.
+priv const WIN_LPTR: u32 = 0x40
+
+/// Foreign calls for the Windows reading. `u64` is an address or a handle, 0 for `NULL`. Memory
+/// that a structure points at comes from `LocalAlloc`, so its address is known and stays valid.
+pub shareable extern service WinOs {
+    /// `PDH_STATUS PdhOpenQueryW(LPCWSTR szDataSource, DWORD_PTR dwUserData, PDH_HQUERY *phQuery)`.
+    @target(os: "windows")
+    priv fn pdh_open(source: u64, user: u64, mut query: u64) -> u32 = "PdhOpenQueryW";
+    @target(os: "windows")
+    priv fn pdh_add_english(query: u64, @ptr path: [u16], user: u64, mut counter: u64) -> u32 = "PdhAddEnglishCounterW";
+    @target(os: "windows")
+    priv fn pdh_collect(query: u64) -> u32 = "PdhCollectQueryData";
+    @target(os: "windows")
+    priv fn pdh_raw_array(counter: u64, mut bytes: u32, mut items: u32, out: u64) -> u32 = "PdhGetRawCounterArrayW";
+    /// Also frees the counters of the query.
+    @target(os: "windows")
+    priv fn pdh_close(query: u64) -> u32 = "PdhCloseQuery";
+    @target(os: "windows")
+    priv fn enum_adapters(@ptr mut args: [u8]) -> u32 = "D3DKMTEnumAdapters2";
+    @target(os: "windows")
+    priv fn query_adapter(@ptr mut args: [u8]) -> u32 = "D3DKMTQueryAdapterInfo";
+    @target(os: "windows")
+    priv fn close_adapter(@ptr args: [u8]) -> u32 = "D3DKMTCloseAdapter";
+    @target(os: "windows")
+    priv fn local_alloc(flags: u32, bytes: u64) -> u64 = "LocalAlloc";
+    @target(os: "windows")
+    priv fn local_free(at: u64) -> u64 = "LocalFree";
+    @target(os: "windows")
+    priv fn memcpy_out(@ptr mut dst: [u8], src: u64, n: u64) -> u64 = "memcpy";
+    @target(os: "windows")
+    priv fn sleep_ms(ms: u32) = "Sleep";
+}
+
+/// One open adapter. The LUID is `HighPart << 32 | LowPart`. It is unique until Windows restarts.
+@derive(Copy, Eq, Show)
+pub struct WinAdapter { pub handle: u32, pub luid: u64 }
+
+/// One counter instance. `value` is `PDH_RAW_COUNTER.FirstValue`.
+@derive(Eq, Show)
+pub struct WinSample { pub name: str, pub value: u64 }
+
+/// The parts of an instance name that identify an engine.
+@derive(Copy, Eq, Show)
+pub struct WinInstance { pub luid: u64, pub phys: u32 = 0, pub engine: Option<u32> = .None }
+
+/// An array of `D3DKMT_ADAPTERINFO`.
+pub fn decode_adapters(b: [u8]) -> Vec<WinAdapter> fails { rv.core.CollectError } {
+    if b.len() % WIN_ADAPTER_BYTES != 0 { fail .Malformed }
+    let out = Vec.new<WinAdapter>()
+    for i in 0..b.len() / WIN_ADAPTER_BYTES {
+        let at = i * WIN_ADAPTER_BYTES
+        let .Some(handle) = le_u32(b, at + WIN_ADAPTER_OFF_HANDLE) else { fail .Malformed }
+        let .Some(luid) = le_u64(b, at + WIN_ADAPTER_OFF_LUID) else { fail .Malformed }
+        out.push(WinAdapter { handle, luid })
+    }
+    out
+}
+
+/// Whether `D3DKMT_ADAPTERTYPE` describes hardware that renders. Microsoft Basic Render Driver
+/// is a software device, and an indirect display is a remote or virtual screen.
+pub fn is_hardware_gpu(flags: u32) -> bool {
+    flags & WIN_TYPE_RENDER != 0 && flags & (WIN_TYPE_SOFTWARE | WIN_TYPE_INDIRECT_DISPLAY) == 0
+}
+
+/// `D3DKMT_ADAPTERREGISTRYINFO.AdapterString`. An empty name is `None`.
+pub fn decode_adapter_name(b: [u8]) -> Option<str> {
+    if b.len() != WIN_REGISTRY_BYTES { return .None }
+    let text = wide_text(b, 0, WIN_NAME_BYTES)?
+    let name = text.trim()
+    if name.is_empty() { .None } else { .Some(name.clone()) }
+}
+
+/// `D3DKMT_SEGMENTSIZEINFO.DedicatedVideoMemorySize`. A GPU that only shares system memory has
+/// none, which is `None` and not a size of zero.
+pub fn decode_dedicated_size(b: [u8]) -> Option<u64> {
+    if b.len() != WIN_SEGMENTS_BYTES { return .None }
+    let bytes = le_u64(b, 0)?
+    if bytes == 0 { .None } else { .Some(bytes) }
+}
+
+/// `D3DKMT_ADAPTER_PERFDATA.Temperature`. The call succeeds with 0 in the fields a driver does
+/// not fill in, so 0 is `None`. Above 200 degrees is not a reading either.
+pub fn decode_temperature(b: [u8]) -> Option<f32> {
+    if b.len() != WIN_PERF_BYTES { return .None }
+    let tenths = le_u32(b, WIN_PERF_OFF_TEMPERATURE)?
+    if tenths == 0 || tenths > 2000 { .None } else { .Some(tenths.to_f32() / 10.0) }
+}
+
+/// The items of a `PdhGetRawCounterArrayW` buffer that was filled at address `base`. An item
+/// whose own status is an error is left out. A name outside the buffer is `.Malformed`.
+pub fn decode_raw_array(b: [u8], items: u32, base: u64) -> Vec<WinSample> fails { rv.core.CollectError } {
+    let n = items.to_u64()
+    if n * PDH_ITEM_BYTES > b.len() { fail .Malformed }
+    let out = Vec.with_capacity<WinSample>(n)
+    for i in 0..n {
+        let at = i * PDH_ITEM_BYTES
+        let .Some(status) = le_u32(b, at + PDH_ITEM_OFF_STATUS) else { fail .Malformed }
+        if status > PDH_CSTATUS_NEW_DATA { continue }
+        let .Some(name_at) = le_u64(b, at + PDH_ITEM_OFF_NAME) else { fail .Malformed }
+        if name_at < base || name_at - base >= b.len() { fail .Malformed }
+        let .Some(name) = wide_text(b, name_at - base, b.len()) else { fail .Malformed }
+        let .Some(value) = le_u64(b, at + PDH_ITEM_OFF_FIRST) else { fail .Malformed }
+        // The counter is signed. A negative total is not a reading.
+        if value > std.i64.MAX.to_u64() { continue }
+        out.push(WinSample { name, value })
+    }
+    out
+}
+
+/// `luid_0x<high>_0x<low>`, `phys_<n>` and `eng_<n>` out of an instance name.
+pub fn parse_instance(name: str) -> Option<WinInstance> {
+    let parts = std.text.split_views(name, "_")
+    let luid: Option<u64> = .None
+    let phys: u32 = 0
+    let engine: Option<u32> = .None
+    let i: u64 = 0
+    while i < parts.len() {
+        if parts[i] == "luid" && i + 2 < parts.len() {
+            luid = .Some((hex_u32(parts[i + 1])?.to_u64() << 32) | hex_u32(parts[i + 2])?.to_u64())
+            i += 3
+        } else if parts[i] == "phys" && i + 1 < parts.len() {
+            phys = small_u32(parts[i + 1])?
+            i += 2
+        } else if parts[i] == "eng" && i + 1 < parts.len() {
+            engine = .Some(small_u32(parts[i + 1])?)
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    .Some(WinInstance { luid: luid?, phys, engine })
+}
+
+priv fn hex_u32(s: str) -> Option<u32> {
+    if s.len() < 3 || s.len() > 10 || !s.starts_with("0x") { return .None }
+    let v: u32 = 0
+    for i in 2..s.len() {
+        let c = s.byte(i)
+        let digit = if c >= '0' && c <= '9' { c - '0' }
+            else if c >= 'a' && c <= 'f' { c - 'a' + 10 }
+            else if c >= 'A' && c <= 'F' { c - 'A' + 10 }
+            else { return .None }
+        v = (v << 4) | digit.to_u32()
+    }
+    .Some(v)
+}
+
+priv fn small_u32(s: str) -> Option<u32> {
+    if s.len() == 0 || s.len() > 9 { return .None }
+    let v: u32 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return .None }
+        v = v * 10 + (c - '0').to_u32()
+    }
+    .Some(v)
+}
+
+/// The busiest engine of one adapter between two collections, from 0 to 1. Processes are added
+/// up per engine. A process seen only once has no difference to add. `None` when the adapter has
+/// no engine in both collections, because that is not the same as an idle GPU.
+pub fn busiest_engine(first: [WinSample], second: [WinSample], luid: u64, elapsed_ns: u64) -> Option<f32> {
+    if elapsed_ns == 0 { return .None }
+    let before = std.Map.with_capacity<str, u64>(first.len())
+    for s in first { before.insert(s.name.clone(), s.value) }
+    let engines = std.Map.new<u64, u64>()
+    for s in second {
+        let .Some(id) = parse_instance(s.name) else { continue }
+        let .Some(engine) = id.engine else { continue }
+        if id.luid != luid { continue }
+        let .Some(start) = before.get_cloned_str(s.name) else { continue }
+        // Lower than before: another process took over the pid.
+        if s.value < start { continue }
+        let key = (id.phys.to_u64() << 32) | engine.to_u64()
+        let sum = engines.get_cloned(key) ?? 0
+        engines.insert(key, sum.saturating_add(s.value - start))
+    }
+    if engines.len() == 0 { return .None }
+    let most: u64 = 0
+    for ticks in engines.values_view() { most = std.num.max<u64>(most, ticks) }
+    let ratio = most.to_f64() * 100.0 / elapsed_ns.to_f64()
+    .Some(if ratio > 1.0 { 1.0 } else { ratio.to_f32() })
+}
+
+/// Dedicated bytes in use on one adapter, over its linked cards. `None` when it is not listed.
+pub fn dedicated_in_use(samples: [WinSample], luid: u64) -> Option<u64> {
+    let total: Option<u64> = .None
+    for s in samples {
+        let .Some(id) = parse_instance(s.name) else { continue }
+        if id.luid == luid { total = .Some((total ?? 0).saturating_add(s.value)) }
+    }
+    total
+}
+
+/// What the counters gave in one read. `load` is by position in the list of adapters asked for.
+priv struct WinCounters { taken_ns: u64, load: Vec<Option<f32>>, memory: Vec<Option<u64>> }
+
+priv fn read_windows() -> rv.core.GpuReading needs { WinOs } fails { rv.core.CollectError } {
+    if !(std.os.target() is .Windows) { fail .Unsupported }
+    let gpus = Vec.new<rv.core.Gpu>()
+    let luids = Vec.new<u64>()
+    win_adapters(mut gpus, mut luids)?
+    if gpus.len() == 0 { fail .Unsupported }
+    // Name, size and temperature stay good when the counters are missing or broken.
+    let counters = try { win_counters(luids.view_of())? } catch {
+        rv.core.CollectError.Os { .. } | rv.core.CollectError.Malformed | rv.core.CollectError.Unsupported | rv.core.CollectError.Denied | rv.core.CollectError.Gone => WinCounters { taken_ns: std.perf.now_ns(), load: [], memory: [] },
+    }
+    for i in 0..gpus.len() {
+        if i < counters.load.len() && counters.load[i] is .Some(ratio) { gpus[i].load = .Some(.Ratio(ratio)) }
+        // Without dedicated memory the counter is about nothing the page could compare it with.
+        if i < counters.memory.len() && gpus[i].memory_total is .Some(_) { gpus[i].memory_used = counters.memory[i] }
+    }
+    reading_of(counters.taken_ns, move gpus)?
+}
+
+/// Hardware adapters in LUID order, with every field that needs no counter.
+priv fn win_adapters(mut gpus: Vec<rv.core.Gpu>, mut luids: Vec<u64>) needs { WinOs } fails { rv.core.CollectError } {
+    if !(std.os.target() is .Windows) { fail .Unsupported }
+    let adapters = win_open_adapters()?
+    defer win_close_adapters(adapters)
+    adapters.sort_by(|a, b| a.luid.cmp(b.luid))
+    let unknown: Option<rv.core.CollectError> = .None
+    for a in adapters {
+        let flags = match try win_query(a.handle, WIN_QUERY_TYPE, WIN_TYPE_BYTES) {
+            .Ok(b) => le_u32(b.view_of(), 0) ?? 0,
+            .Err(e) => { unknown = .Some(e); continue },
+        }
+        if !is_hardware_gpu(flags) { continue }
+        let name = win_field(a.handle, WIN_QUERY_REGISTRY, WIN_REGISTRY_BYTES)
+        let size = win_field(a.handle, WIN_QUERY_SEGMENTS, WIN_SEGMENTS_BYTES)
+        // `PhysicalAdapterIndex` stays 0: the first card of a linked group.
+        let perf = win_field(a.handle, WIN_QUERY_PERF, WIN_PERF_BYTES)
+        gpus.push(rv.core.Gpu {
+            name: decode_adapter_name(name.view_of()) ?? "GPU"
+            memory_total: decode_dedicated_size(size.view_of())
+            celsius: decode_temperature(perf.view_of())
+        })
+        luids.push(a.luid)
+    }
+    // An adapter that would not say what it is may have been the only GPU.
+    if gpus.len() == 0 && unknown is .Some(e) { fail e }
+}
+
+/// Every adapter, each with a handle the caller closes. A failed call opens none.
+priv fn win_open_adapters() -> Vec<WinAdapter> needs { WinOs } fails { rv.core.CollectError } {
+    if !(std.os.target() is .Windows) { fail .Unsupported }
+    let slots = WIN_ADAPTER_SLOTS
+    while slots <= WIN_ADAPTER_MAX {
+        let bytes = slots * WIN_ADAPTER_BYTES
+        let block = win_alloc(bytes)?
+        defer win_free(block)
+        // `D3DKMT_ENUMADAPTERS2`: the count at 0, the array pointer at 8.
+        let args = std.bytes.Bytes.zeroed(16)
+        args.put_u32_le(0, slots.to_u32())
+        args.put_u64_le(8, block)
+        let view = args.slice_mut(0, 16)
+        let status = WinOs.enum_adapters(mut view)
+        if status == WIN_STATUS_BUFFER_TOO_SMALL { slots *= 4; continue }
+        if status != 0 { fail win_status(status) }
+        let n = (le_u32(args.view_of(), 0) ?? 0).to_u64()
+        if n > slots { fail .Malformed }
+        return decode_adapters(win_copy(block, n * WIN_ADAPTER_BYTES).view_of())?
+    }
+    fail .Malformed
+}
+
+priv fn win_close_adapters(adapters: Vec<WinAdapter>) needs { WinOs } {
+    if !(std.os.target() is .Windows) { return }
+    for a in adapters {
+        let args = std.bytes.Bytes.zeroed(4)
+        args.put_u32_le(0, a.handle)
+        let _ = WinOs.close_adapter(args.view_of())
+    }
+}
+
+/// One `D3DKMTQueryAdapterInfo` answer of `size` bytes. The structure goes in zeroed, because some
+/// of them have input fields.
+priv fn win_query(handle: u32, kind: u32, size: u64) -> std.bytes.Bytes needs { WinOs } fails { rv.core.CollectError } {
+    if !(std.os.target() is .Windows) { fail .Unsupported }
+    let block = win_alloc(size)?
+    defer win_free(block)
+    // `D3DKMT_QUERYADAPTERINFO`: the adapter, the type, the data pointer at 8 and its size at 16.
+    let args = std.bytes.Bytes.zeroed(24)
+    args.put_u32_le(0, handle)
+    args.put_u32_le(4, kind)
+    args.put_u64_le(8, block)
+    args.put_u32_le(16, size.to_u32())
+    let view = args.slice_mut(0, 24)
+    let status = WinOs.query_adapter(mut view)
+    if status != 0 { fail win_status(status) }
+    win_copy(block, size)
+}
+
+/// Like `win_query`, with an empty buffer when the query is rejected: decoders answer `None`.
+priv fn win_field(handle: u32, kind: u32, size: u64) -> std.bytes.Bytes needs { WinOs } {
+    if !(std.os.target() is .Windows) { return std.bytes.Bytes.new() }
+    win_query(handle, kind, size) ?? std.bytes.Bytes.new()
+}
+
+/// Two collections of the engine counter `WIN_WINDOW_MS` apart, and memory with the second.
+priv fn win_counters(luids: [u64]) -> WinCounters needs { WinOs } fails { rv.core.CollectError } {
+    if !(std.os.target() is .Windows) { fail .Unsupported }
+    let query: u64 = 0
+    pdh_ok(WinOs.pdh_open(0, 0, mut query))?
+    defer { let _ = WinOs.pdh_close(query) }
+    let engines = win_counter(query, "\\GPU Engine(*)\\Running Time")?
+    let memory = try win_counter(query, "\\GPU Adapter Memory(*)\\Dedicated Usage")
+    pdh_ok(WinOs.pdh_collect(query))?
+    let from_ns = std.perf.now_ns()
+    let first = win_samples(engines)?
+    WinOs.sleep_ms(WIN_WINDOW_MS)
+    pdh_ok(WinOs.pdh_collect(query))?
+    let taken_ns = std.perf.now_ns()
+    let second = win_samples(engines)?
+    let used = match memory { .Ok(counter) => win_samples(counter) ?? [], .Err(_) => [] }
+    let elapsed = taken_ns.saturating_sub(from_ns)
+    WinCounters {
+        taken_ns
+        load: [busiest_engine(first.view_of(), second.view_of(), luid, elapsed) for luid in luids]
+        memory: [dedicated_in_use(used.view_of(), luid) for luid in luids]
+    }
+}
+
+priv fn win_counter(query: u64, path: str) -> u64 needs { WinOs } fails { rv.core.CollectError } {
+    if !(std.os.target() is .Windows) { fail .Unsupported }
+    let wide = std.utf16.utf8_to_utf16(path)
+    wide.push(0)
+    let counter: u64 = 0
+    pdh_ok(WinOs.pdh_add_english(query, wide.view_of(), 0, mut counter))?
+    counter
+}
+
+/// The instances of the last collection. They cannot change until the next one, so the size the
+/// first call asks for is the size the second call needs.
+priv fn win_samples(counter: u64) -> Vec<WinSample> needs { WinOs } fails { rv.core.CollectError } {
+    if !(std.os.target() is .Windows) { fail .Unsupported }
+    let bytes: u32 = 0
+    let items: u32 = 0
+    let status = WinOs.pdh_raw_array(counter, mut bytes, mut items, 0)
+    if status != PDH_MORE_DATA {
+        pdh_ok(status)?
+        return []
+    }
+    if bytes == 0 || bytes > PDH_MAX_BYTES { fail .Malformed }
+    let size = bytes.to_u64()
+    let block = win_alloc(size)?
+    defer win_free(block)
+    pdh_ok(WinOs.pdh_raw_array(counter, mut bytes, mut items, block))?
+    decode_raw_array(win_copy(block, size).view_of(), items, block)?
+}
+
+priv fn pdh_ok(status: u32) fails { rv.core.CollectError } {
+    if status != 0 { fail .Os { code: status.to_i64() } }
+}
+
+/// `ntstatus.h`: access denied, then device removed and no such device, then not supported,
+/// invalid parameter (a query type this Windows does not know) and not implemented.
+priv fn win_status(status: u32) -> rv.core.CollectError {
+    match status {
+        0xC0000022 => .Denied,
+        0xC00002B6 | 0xC000000E => .Gone,
+        0xC00000BB | 0xC000000D | 0xC0000002 => .Unsupported,
+        _ => .Os { code: status.to_i64() - 0x100000000 },
+    }
+}
+
+/// Zeroed memory whose address is known. The caller frees it.
+priv fn win_alloc(bytes: u64) -> u64 needs { WinOs } fails { rv.core.CollectError } {
+    if !(std.os.target() is .Windows) { fail .Unsupported }
+    let at = WinOs.local_alloc(WIN_LPTR, bytes)
+    // `ERROR_NOT_ENOUGH_MEMORY`.
+    if at == 0 { fail .Os { code: 8 } }
+    at
+}
+
+priv fn win_free(at: u64) needs { WinOs } {
+    if !(std.os.target() is .Windows) { return }
+    let _ = WinOs.local_free(at)
+}
+
+priv fn win_copy(src: u64, n: u64) -> std.bytes.Bytes needs { WinOs } {
+    if !(std.os.target() is .Windows) { return std.bytes.Bytes.new() }
+    let out = std.bytes.Bytes.zeroed(n)
+    let view = out.slice_mut(0, n)
+    let _ = WinOs.memcpy_out(mut view, src, n)
+    out
+}

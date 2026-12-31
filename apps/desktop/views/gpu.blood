@@ -1,27 +1,142 @@
-/// GPU page stub: one section per GPU, hiding a field only when the OS never
-/// offers it. F10 (docs/plan/features/F10-gpu.md) owns this view;
-/// F00 ships only the shape the shell connects to.
+/// GPU page: one section per GPU with load, memory, temperature and power, and a chart of load.
+/// Every field is always shown. One the system does not report says so in words.
 namespace rv.desktop.views.gpu
 
+/// `Show` puts one GPU at the top of the page.
 @derive(Copy, Eq, Show)
-pub enum Msg { Poke }
+pub enum Msg { Range(u64), Show(u64) }
 
+/// `first` is the position, in the reading, of the GPU at the top of the page.
 @derive(Copy)
-pub struct State { pub pokes: u64 = 0 }
+pub struct State { pub first: u64 = 0 }
 
-pub fn draw(s: State, app: rv.desktop.Shared, _store: rv.sampler.Store, mut v: ui.View<Msg>) {
-    let t = rv.widgets.palette(rv.desktop.Shared.dark(app))
-    let title = v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_SEMIBOLD) })
-    let muted = v.style(ui.Style { color: .Some(t.muted) })
-    v.col("gpu", ui.Box { gap: 8.0 }) { mut v =>
-        v.text("title", "GPU", title)
-        v.text("stub", "Stub view: F10 draws one section per GPU with load, memory, temperature and power.", muted)
-        v.text("pokes", "routed messages: ${s.pokes}", ui.StyleId.none())
+/// Four cards fit in one row from this content width up.
+priv const WIDE_W: f32 = 860.0
+/// Everything on the page except the plot, with the cards in two rows.
+priv const AROUND_PLOT_H: f32 = 340.0
+
+pub fn draw(s: State, app: rv.desktop.Shared, store: rv.sampler.Store, mut v: ui.View<Msg>) {
+    let dark = rv.desktop.Shared.dark(app)
+    let size = rv.desktop.views.overview.content(mut v)
+    let every_ms = rv.sampler.Config {}.medium_ms
+    let reading = rv.sampler.Store.gpus(store)
+    let recorded: u64 = 0
+    if reading is .Ready { value } && value.gpus.len() > 0 {
+        let top = value.gpus[s.first % value.gpus.len()].name
+        if rv.sampler.Store.gpu_history(store, top) is .Some(h) { recorded = rv.sampler.History.len(h) }
+    }
+    rv.widgets.page(mut v) { mut v =>
+        rv.widgets.page_header(mut v, "GPU", rv.widgets.range_note(recorded, app.chart_minutes, every_ms), app.chart_minutes, dark, |m| Msg.Range(m))
+        match reading {
+            .Loading => rv.widgets.metric_state(mut v, "state", .Loading, dark)
+            .Unavailable { reason } => rv.widgets.metric_state(mut v, "state", .Unavailable { reason }, dark)
+            .Stale { .. } => rv.widgets.metric_state(mut v, "state", .Stale, dark)
+            .Ready { value } => {
+                let n = value.gpus.len()
+                if n == 0 {
+                    // Collectors fail instead of returning no GPU, so this is not a value.
+                    rv.widgets.metric_state(mut v, "state", .Unavailable { reason: .Unsupported }, dark)
+                } else {
+                    // The engine scrolls with the wheel only, so the keyboard changes which GPU
+                    // comes first. The others follow it, and none is ever left out.
+                    let first = s.first % n
+                    if n > 1 {
+                        v.key(.PageDown, ui.Mods {}, .Show((first + 1) % n))
+                        v.key(.PageUp, ui.Mods {}, .Show((first + n - 1) % n))
+                        rv.widgets.note(mut v, "keys", "${n} GPUs. Page Down and Page Up bring the next or the previous one to the top.", dark)
+                    }
+                    for k in 0..n {
+                        let i = (first + k) % n
+                        draw_gpu(mut v, i, value.gpus[i], app, store, size)
+                    }
+                }
+            }
+        }
     }
 }
 
-pub fn on(mut s: State, mut _app: rv.desktop.Shared, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+priv fn draw_gpu(mut v: ui.View<Msg>, at: u64, gpu: rv.core.Gpu, app: rv.desktop.Shared, store: rv.sampler.Store, size: ui.Size) {
+    let dark = rv.desktop.Shared.dark(app)
+    let points = load_points(store, gpu.name, app.chart_minutes)
+    let latest: Option<f32> = if points.len() > 0 { points[points.len() - 1] } else { .None }
+    let any = false
+    for x in points { if x is .Some(_) { any = true } }
+    let part = ui.GridTrack.Fr { n: 1.0 }
+    let tracks: Vec<ui.GridTrack> = if size.w >= WIDE_W { [part, part, part, part] } else { [part, part] }
+    v.col("gpu${at}", ui.Box { gap: 10.0 }) { mut v =>
+        rv.widgets.section(mut v, "name", gpu.name, dark)
+        v.grid("cards", ui.Box { gap: 8.0 }, tracks) { mut v =>
+            rv.widgets.stat(mut v, "load", load_card(gpu.load, latest), dark)
+            rv.widgets.stat(mut v, "memory", memory_card(gpu.memory_used, gpu.memory_total), dark)
+            rv.widgets.stat(mut v, "temperature", temperature_card(gpu.celsius), dark)
+            rv.widgets.stat(mut v, "power", power_card(gpu.watts), dark)
+        }
+        if gpu.load is .None && !any {
+            rv.widgets.note(mut v, "no_chart", "No chart: the system reports no load for this GPU.", dark)
+        } else {
+            let _ = rv.widgets.chart(mut v, "chart", points, [], rv.widgets.ChartSpec {
+                title: "Load of ${gpu.name}", unit: .Percent, scale: .Fixed { lo: 0.0, hi: 1.0 }
+                span: rv.widgets.range_points(app.chart_minutes, rv.sampler.Config {}.medium_ms)
+                span_s: app.chart_minutes * 60, dark, outer: size.w
+                height: std.num.clamp<f32>(size.h - AROUND_PLOT_H, 100.0, 320.0)
+            })
+        }
+    }
+}
+
+/// The newest loads of one GPU inside the chosen range, as shares from 0 to 1, oldest first,
+/// with their gaps. GPUs are read on the medium lane, not at the fast interval.
+priv fn load_points(store: rv.sampler.Store, name: str, minutes: u64) -> Vec<Option<f32>> {
+    let .Some(h) = rv.sampler.Store.gpu_history(store, name) else { return [] }
+    let all = rv.sampler.History.downsample(h, rv.sampler.History.len(h))
+    rv.widgets.tail(all, rv.widgets.range_points(minutes, rv.sampler.Config {}.medium_ms))
+}
+
+/// A field the system does not offer. The text is short, so it fits one line of the smallest card.
+priv fn missing_card(title: str, what: str) -> rv.widgets.StatCard {
+    rv.widgets.StatCard { title: title.clone(), value: "Not available", secondary: "The system reports no ${what}." }
+}
+
+/// `latest` is the newest history point, from 0 to 1. A cumulative counter has one only from its
+/// second reading on.
+pub fn load_card(load: Option<rv.core.GpuLoad>, latest: Option<f32>) -> rv.widgets.StatCard {
+    if load is .None { return missing_card("Load", "load") }
+    if latest is .Some(ratio) {
+        return rv.widgets.StatCard { title: "Load", value: rv.widgets.format_percent(ratio), secondary: "of the time busy" }
+    }
+    rv.widgets.StatCard { title: "Load", value: "No reading", secondary: "Waiting for the next sample." }
+}
+
+pub fn memory_card(used: Option<u64>, total: Option<u64>) -> rv.widgets.StatCard {
+    let title = "Memory in use"
+    let .Some(now) = used else {
+        let card = missing_card(title, "usage")
+        if total is .Some(all) { card.secondary = "The GPU has ${rv.widgets.format_bytes(all)}." }
+        return card
+    }
+    let secondary = "The system does not report a total."
+    if total is .Some(all) && all > 0 {
+        let share = rv.widgets.format_percent((now.to_f64() / all.to_f64()).to_f32())
+        secondary = "${share} of ${rv.widgets.format_bytes(all)}"
+    }
+    rv.widgets.StatCard { title, value: rv.widgets.format_bytes(now), secondary }
+}
+
+pub fn temperature_card(celsius: Option<f32>) -> rv.widgets.StatCard {
+    let .Some(degrees) = celsius else { return missing_card("Temperature", "temperature") }
+    if !std.f32.is_finite(degrees) { return missing_card("Temperature", "temperature") }
+    rv.widgets.StatCard { title: "Temperature", value: "${rv.widgets.format_sample(degrees)} °C", secondary: "from the driver" }
+}
+
+pub fn power_card(watts: Option<f32>) -> rv.widgets.StatCard {
+    let .Some(w) = watts else { return missing_card("Power", "watts") }
+    if !std.f32.is_finite(w) { return missing_card("Power", "watts") }
+    rv.widgets.StatCard { title: "Power", value: "${rv.widgets.format_sample(w)} W", secondary: "from the driver" }
+}
+
+pub fn on(mut s: State, mut app: rv.desktop.Shared, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
     match move msg {
-        .Poke => s.pokes += 1,
+        .Range(m) => app.chart_minutes = m
+        .Show(i) => s.first = i
     }
 }
