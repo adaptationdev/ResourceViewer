@@ -35,4 +35,4 @@ Checked on Windows 11 from `main` at `c5f6516`: `tools/verify.ps1` passes with 3
 | Processes | 1 s | 1.35% | 145 MB | 287 ms |
 | CPU | 500 ms | 1.61% | 147 MB | 249 ms |
 
-All budgets are met in this short run. Memory over one hour, start-up time, sleep and resume, unplugged devices and 150% scaling are for F13. The owner started wave 3 the same day: F13 first, then F14. The licence is MIT (owner decision, 2026-12-30). Open owner decisions: GPU power in watts (needs `std.Unsafe`), and code signing.
+All budgets are met in this short run. Memory over one hour, start-up time, sleep and resume, unplugged devices and 150% scaling are for F13. The owner started wave 3 the same day: F13 first, then F14. The licence is MIT (owner decision, 2026-12-30). GitHub Actions may be used for releases only (owner decision, 2026-12-30); normal verification stays local. Open owner decisions: GPU power in watts (needs `std.Unsafe`), and code signing.
