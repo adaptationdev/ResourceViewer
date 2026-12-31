@@ -1,0 +1,420 @@
+/// Linux temperatures from `/sys/class/hwmon` and batteries from `/sys/class/power_supply`.
+///
+/// Temperatures (`Documentation/ABI/testing/sysfs-class-hwmon`, `Documentation/hwmon/sysfs-interface.rst`):
+/// `name` is the chip, `tempN_input` is in thousandths of a degree Celsius, `tempN_label` is
+/// optional, and `tempN_fault` of 1 means that the input is not to be trusted. A sensor that
+/// cannot be read drops only itself. Very old drivers that keep these files in the parent
+/// device instead are not read.
+///
+/// A label is `chip channel @ place`, for example `nvme Composite @ 0000:01:00.0`. The place is
+/// the device that carries the sensor, taken from the target of the `hwmonN` link. It is always
+/// there, not only when two chips share a name: otherwise unplugging one of two equal drives
+/// would hand its label, and so its history, to the other. `hwmonN` is a last resort, because
+/// it changes between boots.
+///
+/// Batteries (`Documentation/ABI/testing/sysfs-class-power`, `Documentation/power/power_supply_class.rst`,
+/// `drivers/power/supply/power_supply_sysfs.c`): energy in uWh and power in uW, or charge in uAh
+/// and current in uA, plus voltage in uV and `capacity` in percent. Mouse, keyboard and headset
+/// batteries say `scope` `Device` and are ignored, together with their temperatures. The serial
+/// number, manufacturer and model files are never opened.
+namespace rv.sensors
+
+priv const HWMON: str = "/sys/class/hwmon"
+priv const POWER_SUPPLY: str = "/sys/class/power_supply"
+/// Between the name of a sensor and its place.
+pub const PLACE_MARK: str = " @ "
+/// Accepted temperatures, in thousandths of a degree. Both ends are valid.
+priv const MIN_MILLI: i64 = -50_000
+priv const MAX_MILLI: i64 = 150_000
+/// A remaining time above ten days comes from an almost idle meter, not from a real estimate.
+priv const MAX_REMAINING_S: f64 = 864_000.0
+
+/// The reads this file makes. A seam, so tests on any OS can run the whole scan over a made-up
+/// `/sys`. A path that does not exist is `.Gone`.
+service SysFiles {
+    fn read(path: str) -> Vec<u8> fails { rv.core.CollectError }
+    fn names(dir: str) -> Vec<str> fails { rv.core.CollectError }
+    /// The path with every link followed.
+    fn target(path: str) -> str fails { rv.core.CollectError }
+}
+
+layer SystemSysFiles: SysFiles needs { std.sys.Fs } {
+    fn read(path: str) -> Vec<u8> fails { rv.core.CollectError } {
+        try { std.sys.Fs.read(path)? } catch { std.sys.IoError { kind, .. } => fail from_io(kind) }
+    }
+    fn names(dir: str) -> Vec<str> fails { rv.core.CollectError } {
+        let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { kind, .. } => fail from_io(kind) }
+        [e.name.clone() for e in entries]
+    }
+    fn target(path: str) -> str fails { rv.core.CollectError } {
+        try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { kind, .. } => fail from_io(kind) }
+    }
+}
+
+priv fn from_io(kind: std.sys.IoKind) -> rv.core.CollectError {
+    match kind {
+        .NotFound => .Gone,
+        .Denied | .NotPermitted => .Denied,
+        .Invalid | .UnexpectedEof => .Malformed,
+        .Other { code } => .Os { code: code.to_i64() },
+        _ => .Os { code: -1 },
+    }
+}
+
+priv fn read_linux() -> rv.core.SensorReading needs { std.sys.Fs } fails { rv.core.CollectError } {
+    if !(std.os.target() is .Linux) { fail .Unsupported }
+    provide { SystemSysFiles } { linux_sensors()? }
+}
+
+/// Both halves of the reading. One failed half does not hide the other. When the other half has
+/// nothing to show, the failure is reported, so it never looks like a computer without sensors.
+/// A kernel without battery support has no battery; without `hwmon` it has no temperatures
+/// to list, which is `.Unsupported` unless there is a battery.
+fn linux_sensors() -> rv.core.SensorReading needs { SysFiles } fails { rv.core.CollectError } {
+    let temperatures = Vec.new<rv.core.Temperature>()
+    let battery: Option<rv.core.Battery> = .None
+    let no_temperatures: Option<rv.core.CollectError> = try { temperatures = linux_temperatures()?; .None } catch { e => .Some(e) }
+    let no_battery: Option<rv.core.CollectError> = try { battery = linux_battery()?; .None } catch { e => .Some(e) }
+    if temperatures.len() == 0 && battery is .None {
+        if no_battery is .Some(e) && !(e is .Unsupported) { fail e }
+        if no_temperatures is .Some(e) { fail e }
+    }
+    rv.core.SensorReading { temperatures, battery }
+}
+
+/// The trimmed text of a small file.
+priv fn text_of(path: str) -> str needs { SysFiles } fails { rv.core.CollectError } {
+    std.text.from_utf8_lossy(SysFiles.read(path)?.view_of()).trim()
+}
+
+/// The text of a file that a device can lack.
+priv fn maybe_text(path: str) -> Option<str> needs { SysFiles } {
+    match try text_of(path) {
+        .Ok(s) => if s.is_empty() { .None } else { .Some(s) }
+        .Err(_) => .None
+    }
+}
+
+/// The names in a class directory. `.Unsupported` when the kernel has no such class.
+priv fn class_names(dir: str) -> Vec<str> needs { SysFiles } fails { rv.core.CollectError } {
+    try { SysFiles.names(dir)? } catch { e => { if e is .Gone { fail .Unsupported }; fail e } }
+}
+
+/// Decimal digits with an optional minus sign, and nothing else.
+priv fn whole(text: str) -> Option<i64> {
+    let at: u64 = if text.starts_with("-") { 1 } else { 0 }
+    if text.len() == at || text.len() - at > 18 { return .None }
+    let n: i64 = 0
+    for i in at..text.len() {
+        let c = text.byte(i)
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_i64()
+    }
+    .Some(if at == 1 { -n } else { n })
+}
+
+// ---- Temperatures ----
+
+/// One hwmon device. `dir` is its class path.
+priv struct Chip { dir: str, name: str, place: str }
+
+/// Every temperature, sorted by label. No sensors at all is a correct, empty list. Sensors that
+/// exist but could not be read at all are the first error.
+priv fn linux_temperatures() -> Vec<rv.core.Temperature> needs { SysFiles } fails { rv.core.CollectError } {
+    let out = Vec.new<rv.core.Temperature>()
+    let first: Option<rv.core.CollectError> = .None
+    for chip in chips()? {
+        // The device can leave between the two listings.
+        let files = match try SysFiles.names(chip.dir) {
+            .Ok(names) => move names
+            .Err(e) => { if first is .None && !(e is .Gone) { first = .Some(e) }; continue }
+        }
+        let numbers = temperature_channels(files)
+        let names = [maybe_text("${chip.dir}/temp${n}_label") for n in numbers]
+        for i in 0..numbers.len() {
+            match try read_channel(chip.dir, numbers[i], files) {
+                .Ok(celsius) => out.push(rv.core.Temperature {
+                    label: "${chip.name} ${channel_name(names, numbers, i)}${PLACE_MARK}${chip.place}"
+                    celsius
+                })
+                .Err(e) => if first is .None { first = .Some(e) }
+            }
+        }
+    }
+    if out.len() == 0 && first is .Some(e) { fail e }
+    out.sort_by { a, b => natural(a.label, b.label) }
+    out
+}
+
+/// The hwmon devices, except the ones that belong to the battery of a mouse or keyboard.
+priv fn chips() -> Vec<Chip> needs { SysFiles } fails { rv.core.CollectError } {
+    let out = Vec.new<Chip>()
+    let nodes = Vec.new<str>()
+    for node in class_names(HWMON)? {
+        if !node.starts_with("hwmon") { continue }
+        let dir = "${HWMON}/${node}"
+        if maybe_text("${dir}/device/scope") == .Some("Device") { continue }
+        let place = match try SysFiles.target(dir) {
+            .Ok(path) => chip_place(path) ?? node.clone()
+            .Err(_) => node.clone()
+        }
+        out.push(Chip { dir, name: maybe_text("${dir}/name") ?? "unnamed chip", place })
+        nodes.push(node.clone())
+    }
+    // One device can register two chips with the same name. Only then does `hwmonN` tell them apart.
+    let shared = [has_twin(out, i) for i in 0..out.len()]
+    for i in 0..out.len() {
+        if shared[i] { out[i].place = "${out[i].place} ${nodes[i]}" }
+    }
+    out
+}
+
+priv fn has_twin(chips: [Chip], at: u64) -> bool {
+    for i in 0..chips.len() {
+        if i != at && chips[i].name == chips[at].name && chips[i].place == chips[at].place { return true }
+    }
+    false
+}
+
+/// The device that carries a chip: the last part of its real path before `hwmon/hwmonN` or
+/// `hwmonN`. NVMe controllers are numbered as they appear, so the PCI address above them is
+/// used instead.
+pub fn chip_place(path: str) -> Option<str> {
+    let parts = path.split("/")
+    let end = parts.len()
+    while end > 0 {
+        let part = parts[end - 1]
+        if !is_numbered(part, "hwmon") && !is_numbered(part, "nvme") && part != "" { return .Some(part.clone()) }
+        end -= 1
+    }
+    .None
+}
+
+/// `word` alone or followed by digits.
+priv fn is_numbered(text: str, word: str) -> bool {
+    if !text.starts_with(word) { return false }
+    for i in word.len()..text.len() {
+        if text.byte(i) < '0' || text.byte(i) > '9' { return false }
+    }
+    true
+}
+
+/// The `N` of every `tempN_input`, in ascending order.
+pub fn temperature_channels(files: [str]) -> Vec<i64> {
+    let out = Vec.new<i64>()
+    for f in files {
+        if !f.starts_with("temp") || !f.ends_with("_input") || f.len() <= 10 { continue }
+        if whole(f[4..f.len() - 6]) is .Some(n) && n >= 0 { out.push(n) }
+    }
+    out.sort()
+    out
+}
+
+/// The driver's label, or `tempN` when it gives none. A label that the chip uses twice gets the
+/// channel as well. It depends on every channel, readable or not, so it stays the same when one
+/// of them fails.
+priv fn channel_name(names: [Option<str>], numbers: [i64], at: u64) -> str {
+    let channel = "temp${numbers[at]}"
+    let .Some(name) = names[at] else { return channel }
+    for i in 0..names.len() {
+        if i != at && names[i] == names[at] { return "${name} ${channel}" }
+    }
+    name.clone()
+}
+
+priv fn read_channel(dir: str, number: i64, files: [str]) -> f32 needs { SysFiles } fails { rv.core.CollectError } {
+    let fault = "temp${number}_fault"
+    for f in files {
+        if f == fault && maybe_text("${dir}/${fault}") == .Some("1") { fail .Malformed }
+    }
+    decode_milli_celsius(text_of("${dir}/temp${number}_input")?)?
+}
+
+/// `tempN_input` in degrees. Anything outside -50 to 150 degrees is not a real measurement.
+pub fn decode_milli_celsius(text: str) -> f32 fails { rv.core.CollectError } {
+    let .Some(milli) = whole(text) else { fail .Malformed }
+    if milli < MIN_MILLI || milli > MAX_MILLI { fail .Malformed }
+    (milli.to_f64() / 1000.0).to_f32()
+}
+
+/// Text order with numbers by value, so `Core 2` comes before `Core 10`.
+priv fn natural(a: str, b: str) -> std.Ordering {
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        let m = digits_end(a, i)
+        let n = digits_end(b, j)
+        if m > i && n > j {
+            let x = whole(a[i..m])
+            let y = whole(b[j..n])
+            if x is .Some(p) && y is .Some(q) && p != q { return p.cmp(q) }
+            i = m
+            j = n
+            continue
+        }
+        if a.byte(i) != b.byte(j) { return a.byte(i).cmp(b.byte(j)) }
+        i += 1
+        j += 1
+    }
+    let rest = (a.len() - i).cmp(b.len() - j)
+    // `temp1` and `temp01` read the same, but they are two labels.
+    if rest is .Equal { std.text.cmp(a, b) } else { rest }
+}
+
+priv fn digits_end(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }
+    i
+}
+
+// ---- Batteries ----
+
+/// The five words of `POWER_SUPPLY_STATUS_TEXT`. `Not charging` and `Full` are both `Idle`.
+@derive(Copy, Eq, Show)
+pub enum PackStatus { Charging, Discharging, Idle, Unknown }
+
+/// How much is left, how much a full charge holds, and how fast it changes, in one unit.
+@derive(Copy, Eq, Show)
+pub struct Amount { pub now: f64, pub full: f64, pub rate: Option<f64> = .None }
+
+/// One system battery. A field is `None` when the driver has no such file or it cannot be read.
+@derive(Eq, Show)
+pub struct Pack {
+    pub status: PackStatus = .Unknown
+    /// uWh and uW.
+    pub energy: Option<Amount> = .None
+    /// uAh and uA.
+    pub charge: Option<Amount> = .None
+    /// `voltage_min_design`, in uV: the nominal voltage, which turns charge into energy.
+    pub volts: Option<f64> = .None
+    pub percent: Option<f64> = .None
+    /// `time_to_empty_now`, in seconds.
+    pub empty_s: Option<f64> = .None
+}
+
+pub fn decode_status(text: str) -> PackStatus {
+    match text {
+        "Charging" => .Charging
+        "Discharging" => .Discharging
+        "Not charging" | "Full" => .Idle
+        _ => .Unknown
+    }
+}
+
+/// The computer's battery, or `None` when there is none.
+priv fn linux_battery() -> Option<rv.core.Battery> needs { SysFiles } fails { rv.core.CollectError } {
+    let packs = Vec.new<Pack>()
+    for name in class_names(POWER_SUPPLY)? {
+        let dir = "${POWER_SUPPLY}/${name}"
+        let kind = match try text_of("${dir}/type") {
+            .Ok(s) => move s
+            // Unplugged since the listing. Any other failure could hide a battery.
+            .Err(e) => { if e is .Gone { continue }; fail e }
+        }
+        if kind != "Battery" || maybe_text("${dir}/scope") == .Some("Device") { continue }
+        // Without a `present` file the battery counts as present.
+        if maybe_text("${dir}/present") == .Some("0") { continue }
+        packs.push(read_pack(dir))
+    }
+    combine_packs(packs)?
+}
+
+priv fn read_pack(dir: str) -> Pack needs { SysFiles } {
+    Pack {
+        status: decode_status(maybe_text("${dir}/status") ?? "")
+        energy: read_amount(dir, "energy", "power_now")
+        charge: read_amount(dir, "charge", "current_now")
+        volts: positive(number_in("${dir}/voltage_min_design"))
+        percent: number_in("${dir}/capacity")
+        empty_s: positive(number_in("${dir}/time_to_empty_now"))
+    }
+}
+
+priv fn read_amount(dir: str, unit: str, rate: str) -> Option<Amount> needs { SysFiles } {
+    let now = number_in("${dir}/${unit}_now")?
+    let full = positive(number_in("${dir}/${unit}_full"))?
+    if now < 0.0 { return .None }
+    // Some drivers count a discharge as negative.
+    let speed: Option<f64> = match number_in("${dir}/${rate}") { .Some(r) => .Some(if r < 0.0 { -r } else { r }), .None => .None }
+    .Some(Amount { now, full, rate: speed })
+}
+
+priv fn number_in(path: str) -> Option<f64> needs { SysFiles } { .Some(whole(maybe_text(path)?)?.to_f64()) }
+
+priv fn positive(n: Option<f64>) -> Option<f64> {
+    if n is .Some(v) && v > 0.0 { .Some(v) } else { .None }
+}
+
+/// Several batteries become one by energy: the sum of what is left over the sum of what fits.
+/// Averaging percentages would give a small battery the weight of a big one. Charge becomes
+/// energy through the nominal voltage, so batteries with different units can be added.
+///
+/// A battery whose level is unknown, or that cannot be weighed next to others, is `.Malformed`.
+/// Leaving it out would describe only a part of the computer's energy as the whole.
+pub fn combine_packs(packs: [Pack]) -> Option<rv.core.Battery> fails { rv.core.CollectError } {
+    if packs.len() == 0 { return .None }
+    let now: f64 = 0.0
+    let full: f64 = 0.0
+    let rate: Option<f64> = .Some(0.0)
+    for p in packs {
+        let known = if packs.len() == 1 { own_amount(p) } else { energy_amount(p) }
+        let .Some(a) = known else { fail .Malformed }
+        now += std.num.min<f64>(a.now, a.full)
+        full += a.full
+        rate = if rate is .Some(sum) && a.rate is .Some(r) { .Some(sum + r) } else { .None }
+    }
+    let .Some(ratio) = level_ratio(now, full) else { fail .Malformed }
+    let charging = combined_charging([p.status for p in packs])
+    .Some(rv.core.Battery { ratio, charging, remaining_s: remaining(packs, charging, now, rate) })
+}
+
+/// The amount of a lone battery in the driver's own unit. Percent is the last choice, because
+/// it is rounded.
+priv fn own_amount(p: Pack) -> Option<Amount> {
+    if p.energy is .Some(a) { return .Some(a) }
+    if p.charge is .Some(a) { return .Some(a) }
+    let percent = p.percent?
+    if percent < 0.0 || percent > 100.0 { return .None }
+    .Some(Amount { now: percent, full: 100.0 })
+}
+
+/// The amount in uWh and uW. uAh times uV is a million times uWh.
+priv fn energy_amount(p: Pack) -> Option<Amount> {
+    if p.energy is .Some(a) { return .Some(a) }
+    let a = p.charge?
+    let k = p.volts? / 1_000_000.0
+    let rate: Option<f64> = match a.rate { .Some(r) => .Some(r * k), .None => .None }
+    .Some(Amount { now: a.now * k, full: a.full * k, rate })
+}
+
+/// One battery that charges means that the computer charges, and one that discharges means that
+/// it does not. Both at once is a moment of change: `None`. So is an unknown status without
+/// one of those, because the unknown battery could be the one that charges.
+priv fn combined_charging(states: [PackStatus]) -> Option<bool> {
+    let up = false
+    let down = false
+    let unknown = false
+    for s in states {
+        match s {
+            .Charging => up = true
+            .Discharging => down = true
+            .Unknown => unknown = true
+            .Idle => {}
+        }
+    }
+    if up && down { return .None }
+    if up { return .Some(true) }
+    if down { return .Some(false) }
+    if unknown { .None } else { .Some(false) }
+}
+
+/// Seconds until empty while a battery discharges: the driver's own figure for a lone battery,
+/// otherwise what is left over the present rate. `None` when a rate is missing or zero.
+priv fn remaining(packs: [Pack], charging: Option<bool>, now: f64, rate: Option<f64>) -> Option<u32> {
+    let discharging = false
+    for p in packs { if p.status is .Discharging { discharging = true } }
+    if charging != .Some(false) || !discharging { return .None }
+    let seconds = if packs.len() == 1 && packs[0].empty_s is .Some(s) { s } else { now / positive(rate)? * 3600.0 }
+    if seconds > MAX_REMAINING_S { return .None }
+    .Some(seconds.to_u32())
+}

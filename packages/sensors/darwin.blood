@@ -1,0 +1,168 @@
+/// macOS battery from IOKit power sources. Functions, keys and value types follow
+/// `IOPowerSources.h` and `IOPSKeys.h` (IOKitUser `ps.subproj`), and the CoreFoundation numbers
+/// `CFNumber.h` and `CFString.h`.
+///
+/// Ownership: `IOPSCopyPowerSourcesInfo`, `IOPSCopyPowerSourcesList` and
+/// `CFStringCreateWithCString` return references that are released here on every path.
+/// `IOPSGetPowerSourceDescription`, `CFArrayGetValueAtIndex` and `CFDictionaryGetValue` lend
+/// theirs, so those are not released.
+///
+/// When its server does not answer, `IOPSCopyPowerSourcesInfo` returns an empty list, not
+/// `NULL` (`IOPSCopyPowerSourcesByType` in `IOPowerSources.c`). That failure cannot be told
+/// apart from a Mac without a battery.
+///
+/// macOS has no documented call for the CPU temperature, so the temperature list is empty.
+namespace rv.sensors
+
+/// `kCFStringEncodingUTF8`.
+priv const DARWIN_CF_UTF8: u32 = 0x08000100
+/// `kCFNumberSInt64Type`. `CFNumberGetValue` converts the 32-bit numbers of the dictionary.
+priv const DARWIN_CF_SINT64: i64 = 4
+/// `kIOPSInternalBatteryType`. The other type is `UPS`, which is not this computer's battery.
+priv const DARWIN_INTERNAL: str = "InternalBattery"
+/// `kIOPSBatteryPowerValue`.
+priv const DARWIN_ON_BATTERY: str = "Battery Power"
+
+/// Calls behind the macOS reading. `u64` stands for a CoreFoundation reference, 0 for `NULL`.
+pub shareable extern service DarwinOs {
+    @target(os: "macos")
+    priv fn ps_copy_info() -> u64 = "IOPSCopyPowerSourcesInfo";
+    @target(os: "macos")
+    priv fn ps_copy_list(info: u64) -> u64 = "IOPSCopyPowerSourcesList";
+    @target(os: "macos")
+    priv fn ps_get_description(info: u64, source: u64) -> u64 = "IOPSGetPowerSourceDescription";
+    @target(os: "macos")
+    priv fn cf_release(object: u64) = "CFRelease";
+    @target(os: "macos")
+    priv fn cf_get_type_id(object: u64) -> u64 = "CFGetTypeID";
+    @target(os: "macos")
+    priv fn cf_dictionary_type() -> u64 = "CFDictionaryGetTypeID";
+    @target(os: "macos")
+    priv fn cf_number_type() -> u64 = "CFNumberGetTypeID";
+    @target(os: "macos")
+    priv fn cf_string_type() -> u64 = "CFStringGetTypeID";
+    @target(os: "macos")
+    priv fn cf_boolean_type() -> u64 = "CFBooleanGetTypeID";
+    @target(os: "macos")
+    priv fn cf_array_count(array: u64) -> i64 = "CFArrayGetCount";
+    @target(os: "macos")
+    priv fn cf_array_get(array: u64, index: i64) -> u64 = "CFArrayGetValueAtIndex";
+    @target(os: "macos")
+    priv fn cf_dictionary_get(dictionary: u64, key: u64) -> u64 = "CFDictionaryGetValue";
+    @target(os: "macos")
+    priv fn cf_number_get(number: u64, kind: i64, mut value: i64) -> u8 = "CFNumberGetValue";
+    @target(os: "macos")
+    priv fn cf_boolean_get(boolean: u64) -> u8 = "CFBooleanGetValue";
+    @target(os: "macos")
+    priv fn cf_string_create(allocator: u64, text: std.ffi.CStr, encoding: u32) -> u64 = "CFStringCreateWithCString";
+    @target(os: "macos")
+    priv fn cf_string_get(string: u64, @ptr mut out: [u8], cap: i64, encoding: u32) -> u8 = "CFStringGetCString";
+}
+
+/// The keys of one power source that this package reads. `None` is a missing key, or a value
+/// of another type than the header documents.
+@derive(Eq, Show)
+pub struct DarwinSource {
+    /// `Type`.
+    pub kind: Option<str> = .None
+    /// `Is Present`.
+    pub present: Option<bool> = .None
+    /// `Power Source State`.
+    pub state: Option<str> = .None
+    /// `Current Capacity` and `Max Capacity`, in one unit: percent for Apple's batteries.
+    pub current: Option<i64> = .None
+    pub max: Option<i64> = .None
+    /// `Is Charging`.
+    pub charging: Option<bool> = .None
+    /// `Time to Empty`, in minutes. -1 means that macOS is still calculating.
+    pub empty_min: Option<i64> = .None
+}
+
+/// The internal battery among the power sources. A slot whose battery is not present counts as
+/// no battery. `Time to Empty` is only valid while the computer runs on the battery.
+///
+/// macOS gives each battery in percent, so two of them have no weight to add them up with.
+/// No Mac that this app supports has two: that case is `.Malformed`, not a guess.
+pub fn decode_power_sources(sources: [DarwinSource]) -> Option<rv.core.Battery> fails { rv.core.CollectError } {
+    let out: Option<rv.core.Battery> = .None
+    for s in sources {
+        // `Type` is a required key. Without it nobody knows whose battery this is.
+        let .Some(kind) = s.kind else { fail .Malformed }
+        if kind != DARWIN_INTERNAL || s.present == .Some(false) { continue }
+        if out is .Some(_) { fail .Malformed }
+        let .Some(current) = s.current else { fail .Malformed }
+        let .Some(max) = s.max else { fail .Malformed }
+        let .Some(ratio) = level_ratio(current.to_f64(), max.to_f64()) else { fail .Malformed }
+        let on_battery = s.state is .Some(state) && state == DARWIN_ON_BATTERY && s.charging == .Some(false)
+        let remaining_s: Option<u32> = match s.empty_min {
+            .Some(m) => if on_battery && m > 0 && m < 1_000_000 { .Some((m * 60).to_u32()) } else { .None }
+            .None => .None
+        }
+        out = .Some(rv.core.Battery { ratio, charging: s.charging, remaining_s })
+    }
+    out
+}
+
+priv fn read_darwin() -> rv.core.SensorReading needs { DarwinOs } fails { rv.core.CollectError } {
+    if !(std.os.target() is .MacOs) { fail .Unsupported }
+    let info = DarwinOs.ps_copy_info()
+    // `NULL` is a failure without a code, both here and for the list.
+    if info == 0 { fail .Os { code: -1 } }
+    defer DarwinOs.cf_release(info)
+    let list = DarwinOs.ps_copy_list(info)
+    if list == 0 { fail .Os { code: -1 } }
+    defer DarwinOs.cf_release(list)
+    let sources = Vec.new<DarwinSource>()
+    for i in 0..DarwinOs.cf_array_count(list) {
+        let dict = DarwinOs.ps_get_description(info, DarwinOs.cf_array_get(list, i))
+        if dict == 0 || DarwinOs.cf_get_type_id(dict) != DarwinOs.cf_dictionary_type() { fail .Malformed }
+        sources.push(darwin_source(dict))
+    }
+    rv.core.SensorReading { battery: decode_power_sources(sources)? }
+}
+
+priv fn darwin_source(dict: u64) -> DarwinSource needs { DarwinOs } {
+    if !(std.os.target() is .MacOs) { return DarwinSource {} }
+    DarwinSource {
+        kind: darwin_text(darwin_value(dict, c"Type"))
+        present: darwin_bool(darwin_value(dict, c"Is Present"))
+        state: darwin_text(darwin_value(dict, c"Power Source State"))
+        current: darwin_int(darwin_value(dict, c"Current Capacity"))
+        max: darwin_int(darwin_value(dict, c"Max Capacity"))
+        charging: darwin_bool(darwin_value(dict, c"Is Charging"))
+        empty_min: darwin_int(darwin_value(dict, c"Time to Empty"))
+    }
+}
+
+/// A value lent by the dictionary, or 0 when the key is missing. The caller must not release it.
+priv fn darwin_value(dict: u64, name: std.ffi.CStr) -> u64 needs { DarwinOs } {
+    if !(std.os.target() is .MacOs) { return 0 }
+    let key = DarwinOs.cf_string_create(0, name, DARWIN_CF_UTF8)
+    if key == 0 { return 0 }
+    defer DarwinOs.cf_release(key)
+    DarwinOs.cf_dictionary_get(dict, key)
+}
+
+priv fn darwin_text(value: u64) -> Option<str> needs { DarwinOs } {
+    if !(std.os.target() is .MacOs) { return .None }
+    if value == 0 || DarwinOs.cf_get_type_id(value) != DarwinOs.cf_string_type() { return .None }
+    let buf = std.bytes.Bytes.zeroed(64)
+    let view = buf.slice_mut(0, 64)
+    if DarwinOs.cf_string_get(value, mut view, 64, DARWIN_CF_UTF8) == 0 { return .None }
+    let end = std.bytes.find_byte(buf.view_of(), 0, 64, 0)
+    .Some(std.text.from_utf8_lossy(buf.view_of()[0..end]))
+}
+
+priv fn darwin_int(value: u64) -> Option<i64> needs { DarwinOs } {
+    if !(std.os.target() is .MacOs) { return .None }
+    if value == 0 || DarwinOs.cf_get_type_id(value) != DarwinOs.cf_number_type() { return .None }
+    let n: i64 = 0
+    if DarwinOs.cf_number_get(value, DARWIN_CF_SINT64, mut n) == 0 { return .None }
+    .Some(n)
+}
+
+priv fn darwin_bool(value: u64) -> Option<bool> needs { DarwinOs } {
+    if !(std.os.target() is .MacOs) { return .None }
+    if value == 0 || DarwinOs.cf_get_type_id(value) != DarwinOs.cf_boolean_type() { return .None }
+    .Some(DarwinOs.cf_boolean_get(value) != 0)
+}

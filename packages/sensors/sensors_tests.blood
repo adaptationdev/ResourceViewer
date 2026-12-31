@@ -1,9 +1,507 @@
+/// Every fixture is made up. Offsets and values are written as literals, not taken from the
+/// decoders' constants, so a wrong constant makes a test fail.
 namespace rv.sensors
 
-test "stub is unsupported on every OS" {
-    provide { std.sys.Fs.Empty, rv.sensors.Live } {
-        // The stub never reads anything: every OS answers `.Unsupported`, never a fake value.
-        let err: Option<rv.core.CollectError> = try { let _ = rv.core.Sensors.read()?; .None } catch { e => .Some(e) }
-        assert err is .Some(.Unsupported)
+fn error_of(move r: Result<rv.core.SensorReading, rv.core.CollectError>) -> Option<rv.core.CollectError> {
+    match move r { .Ok(_) => .None, .Err(e) => .Some(e) }
+}
+
+fn near(a: f32, b: f32) -> bool { let d = a - b; d < 0.0005 && d > -0.0005 }
+
+// ---- Windows ----
+
+/// `SYSTEM_POWER_STATUS` byte by byte. The last field, the seconds of a full charge, holds a
+/// value that must never appear in a reading.
+fn power_status(ac: u8, flag: u8, percent: u8, seconds: [u8; 4]) -> [u8; 12] {
+    [ac, flag, percent, 0x01, seconds[0], seconds[1], seconds[2], seconds[3], 0x11, 0x22, 0x33, 0x00]
+}
+
+const UNKNOWN_TIME: [u8; 4] = [0xFF, 0xFF, 0xFF, 0xFF]
+
+fn power_error(b: [u8]) -> Option<rv.core.CollectError> {
+    try { let _ = decode_power_status(b)?; .None } catch { e => .Some(e) }
+}
+
+test "windows: a desktop without a battery is a correct reading with no battery" {
+    assert decode_power_status(power_status(1, 128, 255, UNKNOWN_TIME))? is .None
+    // "No battery" wins over whatever the other fields hold.
+    assert decode_power_status(power_status(255, 128, 0, [0, 0, 0, 0]))? is .None
+}
+
+test "windows: a battery that runs, charges and is full" {
+    // 0x00001E78 is 7800 seconds.
+    let runs = decode_power_status(power_status(0, 1, 63, [0x78, 0x1E, 0x00, 0x00]))? ?? rv.core.Battery { ratio: -1.0 }
+    assert near(runs.ratio, 0.63) && runs.charging == .Some(false) && runs.remaining_s == .Some(7800)
+    // Every byte of the time counts: 0x01020304 is 16909060.
+    let long = decode_power_status(power_status(0, 1, 63, [0x04, 0x03, 0x02, 0x01]))? ?? rv.core.Battery { ratio: -1.0 }
+    assert long.remaining_s == .Some(16_909_060)
+    let charges = decode_power_status(power_status(1, 9, 40, UNKNOWN_TIME))? ?? rv.core.Battery { ratio: -1.0 }
+    assert near(charges.ratio, 0.4) && charges.charging == .Some(true) && charges.remaining_s is .None
+    let full = decode_power_status(power_status(1, 1, 100, UNKNOWN_TIME))? ?? rv.core.Battery { ratio: -1.0 }
+    assert full.ratio == 1.0 && full.charging == .Some(false)
+    // An empty battery is a real zero.
+    let empty = decode_power_status(power_status(0, 4, 0, UNKNOWN_TIME))? ?? rv.core.Battery { ratio: -1.0 }
+    assert empty.ratio == 0.0 && empty.remaining_s is .None
+}
+
+test "windows: each unknown value is unknown, never a number" {
+    // Unknown AC line, with and without the charging bit.
+    for flag in [1u8, 9u8] {
+        let b = decode_power_status(power_status(255, flag, 50, UNKNOWN_TIME))? ?? rv.core.Battery { ratio: -1.0 }
+        assert near(b.ratio, 0.5) && b.charging is .None && b.remaining_s is .None
     }
+    // An unknown flag byte also has the "no battery" bit and the charging bit set.
+    let b = decode_power_status(power_status(1, 255, 50, UNKNOWN_TIME))? ?? rv.core.Battery { ratio: -1.0 }
+    assert near(b.ratio, 0.5) && b.charging is .None
+    // Charging without an AC line contradicts itself.
+    let odd = decode_power_status(power_status(0, 9, 50, UNKNOWN_TIME))? ?? rv.core.Battery { ratio: -1.0 }
+    assert odd.charging is .None
+}
+
+test "windows: a battery with an unknown percentage is a failed read, not a missing battery" {
+    assert power_error(power_status(1, 9, 255, UNKNOWN_TIME)) == .Some(.Malformed)
+    assert power_error(power_status(0, 1, 255, [0x78, 0x1E, 0, 0])) == .Some(.Malformed)
+    assert power_error(power_status(1, 255, 255, UNKNOWN_TIME)) == .Some(.Malformed)
+    assert power_error(power_status(1, 1, 101, UNKNOWN_TIME)) == .Some(.Malformed)
+}
+
+test "windows: a record of another size is refused" {
+    let b = power_status(0, 1, 63, UNKNOWN_TIME)
+    assert power_error(b[0..11]) == .Some(.Malformed)
+    assert power_error([]) == .Some(.Malformed)
+}
+
+test "the live reading on this OS holds only valid values" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.sys.Fs.Empty, rv.sensors.Live } {
+        let r = rv.core.Sensors.read()?
+        assert r.temperatures.len() == 0
+        if r.battery is .Some(b) { assert b.ratio >= 0.0 && b.ratio <= 1.0 }
+    }
+}
+
+// ---- Linux ----
+
+/// One made-up file or link. `body` is its text, `link` the real path behind it.
+@derive(Eq)
+struct Node { path: str, body: str = "", link: str = "", error: Option<rv.core.CollectError> = .None }
+
+fn file(path: str, body: str) -> Node { Node { path: path.clone(), body: "${body}\n" } }
+fn broken(path: str, error: rv.core.CollectError) -> Node { Node { path: path.clone(), error: .Some(error) } }
+fn link(path: str, to: str) -> Node { Node { path: path.clone(), link: to.clone() } }
+
+/// A `/sys` made of `nodes`. A folder exists when something lies below it.
+layer FakeSys(move nodes: Vec<Node>): SysFiles {
+    fn read(path: str) -> Vec<u8> fails { rv.core.CollectError } {
+        for n in nodes {
+            if n.path == path {
+                if n.error is .Some(e) { fail e }
+                let bytes: [u8] = n.body
+                return bytes.to_vec()
+            }
+        }
+        fail .Gone
+    }
+    fn names(dir: str) -> Vec<str> fails { rv.core.CollectError } {
+        let out = Vec.new<str>()
+        let found = false
+        for n in nodes {
+            if n.path == dir {
+                if n.error is .Some(e) { fail e }
+                found = true
+            }
+            if !n.path.starts_with("${dir}/") { continue }
+            found = true
+            let rest = n.path[dir.len() + 1..n.path.len()].clone()
+            let parts = rest.split("/")
+            let name = parts[0].clone()
+            let seen = false
+            for o in out { if o == name { seen = true } }
+            if !seen { out.push(move name) }
+        }
+        if !found { fail .Gone }
+        out
+    }
+    fn target(path: str) -> str fails { rv.core.CollectError } {
+        for n in nodes { if n.path == path && n.link != "" { return n.link.clone() } }
+        fail .Gone
+    }
+}
+
+fn hw(n: u64, name: str) -> str { "/sys/class/hwmon/hwmon${n}/${name}" }
+fn ps(supply: str, name: str) -> str { "/sys/class/power_supply/${supply}/${name}" }
+
+fn scan(move nodes: Vec<Node>) -> Result<rv.core.SensorReading, rv.core.CollectError> {
+    provide { FakeSys(move nodes) } { try linux_sensors() }
+}
+
+fn labels(r: rv.core.SensorReading) -> Vec<str> { [t.label.clone() for t in r.temperatures] }
+
+fn no_supplies() -> Node { Node { path: "/sys/class/power_supply" } }
+
+/// Two equal drives, a processor with labels and a board sensor without them.
+fn board() -> Vec<Node> {
+    [
+        no_supplies(),
+        link("/sys/class/hwmon/hwmon0", "/sys/devices/pci0000:00/0000:00:06.0/0000:02:00.0/nvme/nvme0/hwmon0"),
+        file(hw(0, "name"), "nvme"),
+        file(hw(0, "temp1_input"), "38850"),
+        file(hw(0, "temp1_label"), "Composite"),
+        link("/sys/class/hwmon/hwmon1", "/sys/devices/platform/coretemp.0/hwmon/hwmon1"),
+        file(hw(1, "name"), "coretemp"),
+        file(hw(1, "temp12_input"), "52000"),
+        file(hw(1, "temp12_label"), "Core 10"),
+        file(hw(1, "temp4_input"), "51000"),
+        file(hw(1, "temp4_label"), "Core 2"),
+        link("/sys/class/hwmon/hwmon2", "/sys/devices/pci0000:00/0000:00:01.0/0000:01:00.0/nvme/nvme1/hwmon2"),
+        file(hw(2, "name"), "nvme"),
+        file(hw(2, "temp1_input"), "41850"),
+        file(hw(2, "temp1_label"), "Composite"),
+        link("/sys/class/hwmon/hwmon3", "/sys/devices/virtual/thermal/thermal_zone0/hwmon3"),
+        file(hw(3, "name"), "acpitz"),
+        file(hw(3, "temp1_input"), "-4500"),
+        file(hw(3, "fan1_input"), "900"),
+        file(hw(3, "temp1_crit"), "105000"),
+    ]
+}
+
+test "linux: labels come from the device, sorted by number, and equal drives stay apart" {
+    let r = scan(board())?
+    assert r.battery is .None
+    assert labels(r) == [
+        "acpitz temp1 @ thermal_zone0",
+        "coretemp Core 2 @ coretemp.0",
+        "coretemp Core 10 @ coretemp.0",
+        "nvme Composite @ 0000:01:00.0",
+        "nvme Composite @ 0000:02:00.0",
+    ]
+    assert near(r.temperatures[0].celsius, -4.5)
+    assert near(r.temperatures[2].celsius, 52.0)
+    assert near(r.temperatures[3].celsius, 41.85)
+    assert near(r.temperatures[4].celsius, 38.85)
+}
+
+test "linux: a label survives a new boot order and the loss of its twin" {
+    // The same drive is hwmon7 and nvme0 now, and the other drive is gone.
+    let r = scan([
+        no_supplies(),
+        link("/sys/class/hwmon/hwmon7", "/sys/devices/pci0000:00/0000:00:01.0/0000:01:00.0/nvme/nvme0/hwmon7"),
+        file(hw(7, "name"), "nvme"),
+        file(hw(7, "temp1_input"), "41850"),
+        file(hw(7, "temp1_label"), "Composite"),
+    ])?
+    assert labels(r) == ["nvme Composite @ 0000:01:00.0"]
+}
+
+test "linux: a sensor that cannot be read drops only itself" {
+    let nodes = board()
+    nodes.push(broken(hw(1, "temp5_input"), .Os { code: 61 }))
+    nodes.push(file(hw(1, "temp5_label"), "Core 3"))
+    nodes.push(broken(hw(1, "temp6_input"), .Denied))
+    // A whole chip that cannot be listed.
+    nodes.push(broken("/sys/class/hwmon/hwmon4", .Denied))
+    let r = scan(move nodes)?
+    assert r.temperatures.len() == 5
+    assert labels(r) == labels(scan(board())?)
+}
+
+test "linux: sensors that all fail are an error, and no sensors at all is a correct reading" {
+    let failed = scan([no_supplies(), file(hw(0, "name"), "chip"), broken(hw(0, "temp1_input"), .Os { code: 5 })])
+    assert error_of(move failed) == .Some(.Os { code: 5 })
+    let none = scan([no_supplies(), file(hw(0, "name"), "fans"), file(hw(0, "fan1_input"), "900")])?
+    assert none.temperatures.len() == 0 && none.battery is .None
+    // The class folders of a virtual machine: present and empty.
+    let empty = scan([no_supplies(), Node { path: "/sys/class/hwmon" }])?
+    assert empty.temperatures.len() == 0
+    // No such class in the kernel, and a folder that may not be read.
+    assert error_of(scan([no_supplies()])) == .Some(.Unsupported)
+    assert error_of(scan([])) == .Some(.Unsupported)
+    assert error_of(scan([no_supplies(), broken("/sys/class/hwmon", .Denied)])) == .Some(.Denied)
+}
+
+fn milli_error(text: str) -> Option<rv.core.CollectError> {
+    try { let _ = decode_milli_celsius(text)?; .None } catch { e => .Some(e) }
+}
+
+test "readings outside -50 to 150 degrees and broken text are discarded" {
+    assert decode_milli_celsius("150000")? == 150.0
+    assert decode_milli_celsius("-50000")? == -50.0
+    assert decode_milli_celsius("0")? == 0.0
+    for bad in ["150001", "-50001", "4294967295", "-273150", "", "-", "4x", "41.5", "+4", "9999999999999999999999"] {
+        assert milli_error(bad) == .Some(.Malformed)
+    }
+    // In a scan the invalid one goes and its neighbour stays.
+    let r = scan([
+        no_supplies(),
+        file(hw(0, "name"), "chip"),
+        file(hw(0, "temp1_input"), "255000"),
+        file(hw(0, "temp2_input"), "30000"),
+        // The chip says that this input is broken.
+        file(hw(0, "temp3_input"), "31000"),
+        file(hw(0, "temp3_fault"), "1"),
+        file(hw(0, "temp4_input"), "32000"),
+        file(hw(0, "temp4_fault"), "0"),
+    ])?
+    assert labels(r) == ["chip temp2 @ hwmon0", "chip temp4 @ hwmon0"]
+}
+
+test "linux: every label in a reading is unique" {
+    let twin = "/sys/devices/platform/board.0/hwmon"
+    let r = scan([
+        no_supplies(),
+        link("/sys/class/hwmon/hwmon0", "${twin}/hwmon0"),
+        file(hw(0, "name"), "chip"),
+        file(hw(0, "temp1_input"), "30000"),
+        file(hw(0, "temp1_label"), "Sensor"),
+        file(hw(0, "temp2_input"), "31000"),
+        file(hw(0, "temp2_label"), "Sensor"),
+        file(hw(0, "temp3_input"), "32000"),
+        link("/sys/class/hwmon/hwmon1", "${twin}/hwmon1"),
+        file(hw(1, "name"), "chip"),
+        file(hw(1, "temp3_input"), "33000"),
+    ])?
+    assert labels(r) == [
+        "chip Sensor temp1 @ board.0 hwmon0",
+        "chip Sensor temp2 @ board.0 hwmon0",
+        "chip temp3 @ board.0 hwmon0",
+        "chip temp3 @ board.0 hwmon1",
+    ]
+}
+
+test "linux: a repeated label keeps its channel when the other one fails" {
+    let r = scan([
+        no_supplies(),
+        file(hw(0, "name"), "chip"),
+        broken(hw(0, "temp1_input"), .Os { code: 61 }),
+        file(hw(0, "temp1_label"), "Sensor"),
+        file(hw(0, "temp2_input"), "31000"),
+        file(hw(0, "temp2_label"), "Sensor"),
+    ])?
+    assert labels(r) == ["chip Sensor temp2 @ hwmon0"]
+}
+
+test "linux: the place is the device above the chip" {
+    assert chip_place("/sys/devices/pci0000:00/0000:00:1f.4/i2c-0/0-0050/hwmon/hwmon4") == .Some("0-0050")
+    assert chip_place("/sys/devices/pci0000:00/0000:00:18.3/hwmon/hwmon2") == .Some("0000:00:18.3")
+    assert chip_place("/sys/devices/pci0000:00/0000:01:00.0/nvme/nvme12/hwmon10") == .Some("0000:01:00.0")
+    assert chip_place("/") is .None
+}
+
+fn energy_battery() -> Vec<Node> {
+    [
+        Node { path: "/sys/class/hwmon" },
+        file(ps("AC", "type"), "Mains"),
+        file(ps("AC", "online"), "0"),
+        file(ps("BAT0", "type"), "Battery"),
+        file(ps("BAT0", "present"), "1"),
+        file(ps("BAT0", "status"), "Discharging"),
+        file(ps("BAT0", "energy_now"), "30000000"),
+        file(ps("BAT0", "energy_full"), "40000000"),
+        file(ps("BAT0", "energy_full_design"), "60000000"),
+        file(ps("BAT0", "power_now"), "10000000"),
+        file(ps("BAT0", "capacity"), "74"),
+    ]
+}
+
+test "linux: a battery that reports energy" {
+    let r = scan(energy_battery())?
+    let b = r.battery ?? rv.core.Battery { ratio: -1.0 }
+    // 30 of 40 Wh at 10 W: three hours.
+    assert near(b.ratio, 0.75) && b.charging == .Some(false) && b.remaining_s == .Some(10_800)
+}
+
+test "linux: a battery that reports charge, with a negative current" {
+    let r = scan([
+        Node { path: "/sys/class/hwmon" },
+        file(ps("BAT1", "type"), "Battery"),
+        file(ps("BAT1", "status"), "Discharging"),
+        file(ps("BAT1", "charge_now"), "1000000"),
+        file(ps("BAT1", "charge_full"), "4000000"),
+        file(ps("BAT1", "current_now"), "-2000000"),
+    ])?
+    let b = r.battery ?? rv.core.Battery { ratio: -1.0 }
+    assert near(b.ratio, 0.25) && b.charging == .Some(false) && b.remaining_s == .Some(1800)
+}
+
+test "linux: peripherals, chargers and empty slots are not this computer's battery" {
+    let r = scan([
+        link("/sys/class/hwmon/hwmon0", "/sys/devices/virtual/misc/uhid/0003:0001/power_supply/mouse-battery/hwmon0"),
+        file(hw(0, "name"), "mouse_battery"),
+        file(hw(0, "device/scope"), "Device"),
+        file(hw(0, "temp1_input"), "30000"),
+        file(ps("mouse-battery", "type"), "Battery"),
+        file(ps("mouse-battery", "scope"), "Device"),
+        file(ps("mouse-battery", "capacity"), "80"),
+        file(ps("AC", "type"), "Mains"),
+        file(ps("ups", "type"), "UPS"),
+        file(ps("ups", "capacity"), "90"),
+        file(ps("BAT1", "type"), "Battery"),
+        file(ps("BAT1", "scope"), "System"),
+        file(ps("BAT1", "present"), "0"),
+        broken(ps("BAT1", "capacity"), .Os { code: 19 }),
+    ])?
+    assert r.battery is .None
+    assert r.temperatures.len() == 0
+}
+
+test "linux: a battery without a level is an error, unless there are temperatures to show" {
+    let silent: Vec<Node> = [
+        file(ps("BAT0", "type"), "Battery"),
+        file(ps("BAT0", "status"), "Unknown"),
+        broken(ps("BAT0", "energy_now"), .Os { code: 19 }),
+    ]
+    let alone: Vec<Node> = [Node { path: "/sys/class/hwmon" }]
+    for n in silent { alone.push(n.clone()) }
+    assert error_of(scan(move alone)) == .Some(.Malformed)
+    // A type that cannot be read may hide a battery.
+    assert error_of(scan([Node { path: "/sys/class/hwmon" }, broken(ps("BAT0", "type"), .Denied)])) == .Some(.Denied)
+    let mixed: Vec<Node> = [file(hw(0, "name"), "chip"), file(hw(0, "temp1_input"), "30000")]
+    for n in silent { mixed.push(n.clone()) }
+    let r = scan(move mixed)?
+    assert r.temperatures.len() == 1 && r.battery is .None
+}
+
+test "linux: a kernel without hwmon still shows its battery" {
+    let r = scan([
+        file(ps("BAT0", "type"), "Battery"),
+        file(ps("BAT0", "capacity"), "55"),
+        file(ps("BAT0", "status"), "Not charging"),
+    ])?
+    let b = r.battery ?? rv.core.Battery { ratio: -1.0 }
+    assert near(b.ratio, 0.55) && b.charging == .Some(false) && b.remaining_s is .None
+}
+
+test "linux: the five status words" {
+    assert decode_status("Charging") is .Charging
+    assert decode_status("Discharging") is .Discharging
+    assert decode_status("Not charging") is .Idle
+    assert decode_status("Full") is .Idle
+    assert decode_status("Unknown") is .Unknown
+    assert decode_status("") is .Unknown
+}
+
+fn pack(status: PackStatus, now: f64, full: f64, rate: f64) -> Pack {
+    Pack { status, energy: .Some(Amount { now, full, rate: .Some(rate) }) }
+}
+
+fn combined(packs: [Pack]) -> rv.core.Battery fails { rv.core.CollectError } {
+    combine_packs(packs)? ?? rv.core.Battery { ratio: -1.0 }
+}
+
+fn charging_of(x: PackStatus, y: PackStatus) -> Option<bool> { combined_charging([x, y]) }
+
+fn pack_error(packs: [Pack]) -> Option<rv.core.CollectError> {
+    try { let _ = combine_packs(packs)?; .None } catch { e => .Some(e) }
+}
+
+test "linux: two batteries are added by energy, not averaged" {
+    // 10 of 20 Wh and 70 of 80 Wh are 80%. The average of 50% and 87.5% would be 68.75%.
+    let b = combined([pack(.Idle, 10_000_000.0, 20_000_000.0, 0.0), pack(.Discharging, 70_000_000.0, 80_000_000.0, 20_000_000.0)])?
+    assert near(b.ratio, 0.8) && b.charging == .Some(false)
+    // 80 Wh at 20 W.
+    assert b.remaining_s == .Some(14_400)
+}
+
+test "linux: different units are added through the nominal voltage, or not at all" {
+    let charge = Pack { status: .Idle, charge: .Some(Amount { now: 1_000_000.0, full: 4_000_000.0, rate: .Some(0.0) }), volts: .Some(10_000_000.0) }
+    let energy = pack(.Discharging, 50_000_000.0, 60_000_000.0, 30_000_000.0)
+    // 1 of 4 Ah at 10 V is 10 of 40 Wh. With 50 of 60 Wh that is 60%.
+    let b = combined([charge.clone(), energy.clone()])?
+    assert near(b.ratio, 0.6) && b.remaining_s == .Some(7200)
+    // Without the voltage, or with only a percentage, there is no weight.
+    assert pack_error([Pack { status: .Idle, charge: charge.charge }, energy.clone()]) == .Some(.Malformed)
+    assert pack_error([Pack { status: .Idle, percent: .Some(90.0) }, energy]) == .Some(.Malformed)
+}
+
+test "linux: a level outside its range is not shown as a number" {
+    assert pack_error([Pack { percent: .Some(101.0) }]) == .Some(.Malformed)
+    assert pack_error([Pack { percent: .Some(-1.0) }]) == .Some(.Malformed)
+    assert pack_error([Pack {}]) == .Some(.Malformed)
+    // Slightly above the last full charge is full, for one battery and inside a sum.
+    assert combined([pack(.Idle, 41.0, 40.0, 0.0)])?.ratio == 1.0
+    assert near(combined([pack(.Idle, 60.0, 40.0, 0.0), pack(.Idle, 0.0, 40.0, 0.0)])?.ratio, 0.5)
+    assert combine_packs([])? is .None
+}
+
+test "linux: charging of several batteries, and the time left only while discharging" {
+    assert charging_of(.Charging, .Idle) == .Some(true)
+    assert charging_of(.Charging, .Unknown) == .Some(true)
+    assert charging_of(.Discharging, .Unknown) == .Some(false)
+    assert charging_of(.Discharging, .Idle) == .Some(false)
+    assert charging_of(.Idle, .Idle) == .Some(false)
+    assert charging_of(.Idle, .Unknown) is .None
+    assert charging_of(.Charging, .Discharging) is .None
+    assert combined([pack(.Charging, 10.0, 40.0, 5.0)])?.remaining_s is .None
+    assert combined([pack(.Idle, 10.0, 40.0, 5.0)])?.remaining_s is .None
+    assert combined([pack(.Unknown, 10.0, 40.0, 5.0)])?.charging is .None
+    // No rate, and a rate so small that the answer means nothing.
+    assert combined([pack(.Discharging, 10.0, 40.0, 0.0)])?.remaining_s is .None
+    assert combined([pack(.Discharging, 40.0, 40.0, 0.1)])?.remaining_s is .None
+    // The driver's own estimate comes first.
+    let own = pack(.Discharging, 10.0, 40.0, 5.0)
+    own.empty_s = .Some(600.0)
+    assert combined([own])?.remaining_s == .Some(600)
+}
+
+// ---- macOS ----
+
+fn internal() -> DarwinSource {
+    DarwinSource {
+        kind: .Some("InternalBattery"), present: .Some(true), state: .Some("Battery Power")
+        current: .Some(63), max: .Some(100), charging: .Some(false), empty_min: .Some(130)
+    }
+}
+
+fn darwin_one(s: DarwinSource) -> rv.core.Battery fails { rv.core.CollectError } {
+    decode_power_sources([s.clone()])? ?? rv.core.Battery { ratio: -1.0 }
+}
+
+fn darwin_error(sources: [DarwinSource]) -> Option<rv.core.CollectError> {
+    try { let _ = decode_power_sources(sources)?; .None } catch { e => .Some(e) }
+}
+
+test "macos: the internal battery, in minutes, and only while it runs the computer" {
+    let runs = darwin_one(internal())?
+    assert near(runs.ratio, 0.63) && runs.charging == .Some(false) && runs.remaining_s == .Some(7800)
+    let plugged = internal()
+    plugged.state = .Some("AC Power")
+    assert darwin_one(plugged)?.remaining_s is .None
+    let charging = internal()
+    charging.charging = .Some(true)
+    assert darwin_one(charging)?.charging == .Some(true) && darwin_one(charging)?.remaining_s is .None
+    let thinking = internal()
+    thinking.empty_min = .Some(-1)
+    assert darwin_one(thinking)?.remaining_s is .None
+    // Capacities in mAh are divided the same way.
+    let mah = internal()
+    mah.current = .Some(1500)
+    mah.max = .Some(6000)
+    assert near(darwin_one(mah)?.ratio, 0.25)
+    // A battery slightly above its last full charge is full, never over 100%.
+    mah.current = .Some(6100)
+    assert darwin_one(mah)?.ratio == 1.0
+}
+
+test "macos: a UPS, an empty slot and an empty list are no battery; missing keys are an error" {
+    assert decode_power_sources([])? is .None
+    let ups = internal()
+    ups.kind = .Some("UPS")
+    assert decode_power_sources([ups.clone()])? is .None
+    let slot = internal()
+    slot.present = .Some(false)
+    assert decode_power_sources([slot.clone()])? is .None
+    assert decode_power_sources([ups.clone(), internal()])? is .Some(_)
+    let nameless = internal()
+    nameless.kind = .None
+    assert darwin_error([nameless.clone()]) == .Some(.Malformed)
+    let no_level = internal()
+    no_level.current = .None
+    assert darwin_error([no_level.clone()]) == .Some(.Malformed)
+    let no_max = internal()
+    no_max.max = .Some(0)
+    assert darwin_error([no_max.clone()]) == .Some(.Malformed)
+    assert darwin_error([internal(), internal()]) == .Some(.Malformed)
+    let unsure = internal()
+    unsure.charging = .None
+    assert darwin_one(unsure)?.charging is .None && darwin_one(unsure)?.remaining_s is .None
 }

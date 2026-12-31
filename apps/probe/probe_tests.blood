@@ -34,6 +34,6 @@ test "read_all reports every metric under the F00 stubs" {
         assert out.len() == 8
         let text = render(.None, out)
         assert text.contains("cpu:")
-        assert text.contains("sensors: not available")
+        assert text.contains("sensors:")
     }
 }

@@ -1,27 +1,297 @@
-/// Sensors page stub: temperatures and battery, and an explanation where the OS
-/// offers no unprivileged API. F11 (docs/plan/features/F11-sensors.md) owns this
-/// view; F00 ships only the shape the shell connects to.
+/// Sensors page: the battery, every temperature the system gives, and plain words where it
+/// gives none. A correct reading with nothing in it is explained calmly; a failed one says
+/// "Not available" with its reason.
 namespace rv.desktop.views.sensors
 
+const TITLE_H: f32 = 32.0
+const ROW_H: f32 = 34.0
+/// Height of the plot in the battery part, and the width of the facts beside it.
+const BATTERY_PLOT: f32 = 60.0
+const FACTS_W: f32 = 270.0
+/// What stands above and below the rows, gaps included: header, heading, caption and a pager.
+const AROUND_ROWS: f32 = 140.0
+const BATTERY_H: f32 = 142.0
+const LINK_H: f32 = 34.0
+/// Battery levels that warn, while it is not charging.
+const LOW: f32 = 0.20
+const VERY_LOW: f32 = 0.10
+
 @derive(Copy, Eq, Show)
-pub enum Msg { Poke }
+pub enum Msg {
+    Range(u64)
+    ListPage(u64)
+    OpenGpu
+}
 
 @derive(Copy)
-pub struct State { pub pokes: u64 = 0 }
+pub struct State {
+    /// The page of the temperature list, from 0.
+    pub list_page: u64 = 0
+}
 
-pub fn draw(s: State, app: rv.desktop.Shared, _store: rv.sampler.Store, mut v: ui.View<Msg>) {
-    let t = rv.widgets.palette(rv.desktop.Shared.dark(app))
-    let title = v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_SEMIBOLD) })
-    let muted = v.style(ui.Style { color: .Some(t.muted) })
-    v.col("sensors", ui.Box { gap: 8.0 }) { mut v =>
-        v.text("title", "Sensors", title)
-        v.text("stub", "Stub view: F11 draws temperatures and battery, and explains what the OS hides.", muted)
-        v.text("pokes", "routed messages: ${s.pokes}", ui.StyleId.none())
+// ---- Words ----
+
+/// Why a correct reading holds no temperatures.
+pub fn no_temperatures_text(os: std.os.Os) -> str {
+    match os {
+        .Windows => "The sensors were read without errors. Windows has no documented way for a normal program to read the CPU temperature: the sensor is inside the processor, and only a driver with full access to the system can reach it. Resource Viewer installs no drivers and does not ask for administrator rights, so this list stays empty on Windows."
+        .MacOs => "The sensors were read without errors. macOS has no public way for an app to read the CPU temperature. Apple keeps those sensors for the system itself, so this list stays empty on a Mac."
+        _ => "Linux lists no temperature sensor that can be read here. This is common in virtual machines, and on computers whose sensor driver is not loaded."
     }
 }
 
-pub fn on(mut s: State, mut _app: rv.desktop.Shared, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+/// Linux can list a battery without a readable level, and the reading cannot tell the two apart.
+pub fn no_battery_text(os: std.os.Os) -> str {
+    match os {
+        .Windows => "Windows reports no battery in this computer."
+        .MacOs => "macOS reports no battery."
+        _ => "Linux reports no battery, or none with a level that can be read."
+    }
+}
+
+pub fn charging_text(charging: Option<bool>) -> str {
+    match charging {
+        .Some(true) => "Charging"
+        .Some(false) => "Not charging"
+        .None => "Not available"
+    }
+}
+
+/// Whole minutes: the system only estimates this.
+pub fn time_left_text(remaining_s: Option<u32>) -> str {
+    let .Some(s) = remaining_s else { return "Not available" }
+    if s < 60 { return "Less than a minute" }
+    "About ${rv.widgets.format_duration((s / 60 * 60).to_u64())}"
+}
+
+/// `warn_at` and `danger_at` for `usage_bar`, whose levels warn about full, not about empty.
+/// 0 switches a level on, and `NAN` switches it off.
+priv fn battery_levels(b: rv.core.Battery) -> (f32, f32) {
+    let off = std.f32.NAN
+    if b.charging == .Some(true) || b.ratio > LOW { return (off, off) }
+    if b.ratio > VERY_LOW { (0.0, off) } else { (off, 0.0) }
+}
+
+/// A sensor label as its name and its place. The place is empty when the label has none.
+priv fn split_label(label: str) -> (str, str) {
+    let mark = " @ "
+    match try std.text.rfind(label, mark) {
+        .Ok(at) => (label[0..at].clone(), label[at + mark.len()..label.len()].clone())
+        .Err(_) => (label.clone(), "")
+    }
+}
+
+// ---- Charts ----
+
+/// The sensor lane always reads at the slow interval; the fast one in the settings is not its own.
+priv fn interval_ms() -> u64 { rv.sampler.Config {}.slow_ms }
+
+/// The newest samples of the chart range, gaps included.
+priv fn newest(h: rv.sampler.History, minutes: u64) -> Vec<Option<f32>> {
+    let all = rv.sampler.History.downsample(h, rv.sampler.History.len(h))
+    rv.widgets.tail(all, rv.widgets.range_points(minutes, interval_ms()))
+}
+
+/// 0 to 100 degrees, or wider when a sample lies outside, so that all rows share one scale.
+priv fn temperature_scale(series: [Vec<Option<f32>>]) -> (f32, f32) {
+    let lo: f32 = 0.0
+    let hi: f32 = 100.0
+    for data in series {
+        for point in data {
+            if point is .Some(c) {
+                if c < 0.0 { lo = -50.0 }
+                if c > 100.0 { hi = 150.0 }
+            }
+        }
+    }
+    (lo, hi)
+}
+
+// ---- Parts ----
+
+priv fn text_style(mut v: ui.View<Msg>, size: f32, face: u8, ink: ui.Color, align: ui.TextAlign = .Left) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.aligned(size, face, align), color: .Some(ink) })
+}
+
+priv fn fact(mut v: ui.View<Msg>, key: str, name: str, value: str, p: rv.widgets.Palette) {
+    let muted = text_style(mut v, 12.0, ui.FACE_REGULAR, p.muted)
+    let ink = text_style(mut v, 12.0, ui.FACE_REGULAR, p.text)
+    v.row(key, ui.Box { gap: 8.0 }) { mut v =>
+        v.text_box("name", name, .Fixed(64.0), .Hug, muted)
+        v.text_box("value", value, .Fill, .Hug, ink)
+    }
+}
+
+priv fn draw_battery(b: rv.core.Battery, app: rv.desktop.Shared, store: rv.sampler.Store, width: f32, mut v: ui.View<Msg>) {
+    let dark = rv.desktop.Shared.dark(app)
+    let p = rv.widgets.palette(dark)
+    let (warn, danger) = battery_levels(b)
+    let data = newest(rv.sampler.Store.battery_history(store), app.chart_minutes)
+    rv.widgets.section(mut v, "battery_title", "Battery", dark)
+    v.row("battery", ui.Box { gap: 10.0 }) { mut v =>
+        v.col("facts", ui.Box { w: .Fixed(FACTS_W), gap: 10.0 }) { mut v =>
+            rv.widgets.usage_bar(mut v, "level", b.ratio, warn, danger, dark)
+            fact(mut v, "state", "State", charging_text(b.charging), p)
+            fact(mut v, "left", "Time left", time_left_text(b.remaining_s), p)
+        }
+        let _ = rv.widgets.chart(mut v, "history", data, [], rv.widgets.ChartSpec {
+            title: "Battery level", unit: .Percent, scale: .Fixed { lo: 0.0, hi: 1.0 }
+            span: rv.widgets.range_points(app.chart_minutes, interval_ms())
+            span_s: app.chart_minutes * 60, dark, outer: width - FACTS_W - 10.0, height: BATTERY_PLOT
+        })
+    }
+}
+
+priv fn row_label(t: rv.core.Temperature) -> str {
+    let (name, place) = split_label(t.label)
+    let at = if place == "" { "" } else { ", on ${place}" }
+    "${name}, ${rv.widgets.format_sample(t.celsius)} degrees Celsius${at}"
+}
+
+/// The temperatures, cut into pages that fit the window as the other lists are.
+priv fn draw_temperatures(s: State, all: [rv.core.Temperature], room: f32, width: f32, app: rv.desktop.Shared, store: rv.sampler.Store, mut v: ui.View<Msg>) {
+    let dark = rv.desktop.Shared.dark(app)
+    let p = rv.widgets.palette(dark)
+    let minutes = app.chart_minutes
+    let per = rv.widgets.rows_per_page(all.len(), std.num.max<u64>((room / ROW_H).to_u64(), 2))
+    let pages = rv.widgets.page_count(all.len(), per)
+    let at = std.num.min<u64>(s.list_page, pages - 1)
+    let first = at * per
+    let end = std.num.min<u64>(first + per, all.len())
+    let series = Vec.new<Vec<Option<f32>>>()
+    for i in first..end {
+        series.push(match rv.sampler.Store.temperature_history(store, all[i].label) {
+            .Some(h) => newest(h, minutes)
+            .None => []
+        })
+    }
+    let (lo, hi) = temperature_scale(series)
+    let span = rv.widgets.range_points(minutes, interval_ms())
+    let name_font = ui.Font.sized(12.0, ui.FACE_MEDIUM)
+    let place_font = ui.Font.sized(12.0, ui.FACE_REGULAR)
+    let name_st = v.style(ui.Style { font: name_font, color: .Some(p.text) })
+    let place_st = v.style(ui.Style { font: place_font, color: .Some(p.muted) })
+    let value_st = text_style(mut v, 13.0, ui.FACE_TABULAR_MONO, p.text, .Right)
+    let place_w: f32 = 130.0
+    let plot_w: f32 = 110.0
+    let value_w: f32 = 76.0
+    let name_w = std.num.max<f32>(width - place_w - plot_w - value_w - 30.0, 60.0)
+    rv.widgets.section(mut v, "temperatures_title", "Temperatures", dark)
+    v.col("temperatures", ui.Box { gap: 0.0 }) { mut v =>
+        for i in first..end {
+            let t = all[i]
+            let (name, place) = split_label(t.label)
+            let shown = rv.widgets.fit_text(mut v, name, name_font, name_w)
+            let shown_place = rv.widgets.fit_text(mut v, place, place_font, place_w)
+            v.row(t.label, ui.Box { h: .Fixed(ROW_H), gap: 10.0, align: .Center }) { mut v =>
+                v.describe_label(row_label(t))
+                v.row("cells", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                    v.decorative()
+                    v.text_box("name", shown, .Fixed(name_w), .Hug, name_st)
+                    v.text_box("place", shown_place, .Fixed(place_w), .Hug, place_st)
+                    rv.widgets.plot(mut v, "plot", series[i - first], [], rv.widgets.Axis { lo, hi }, span, plot_w, 24.0, dark)
+                    v.text_box("value", "${rv.widgets.format_sample(t.celsius)} °C", .Fixed(value_w), .Hug, value_st)
+                }
+            }
+        }
+        rv.widgets.pager(mut v, "pages", "temperatures", at, pages, dark, |n| Msg.ListPage(n))
+    }
+    rv.widgets.note(mut v, "scale", "Small charts: ${rv.widgets.format_sample(lo)} to ${rv.widgets.format_sample(hi)} °C", dark)
+}
+
+/// Whether the GPU page has a temperature to show now.
+priv fn gpu_has_temperature(store: rv.sampler.Store) -> bool {
+    match rv.sampler.Store.gpus(store) {
+        .Ready { value } => {
+            for g in value.gpus { if g.celsius is .Some(_) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn draw_gpu_link(mut v: ui.View<Msg>, dark: bool) {
+    let p = rv.widgets.palette(dark)
+    let button = v.style(ui.Style {
+        font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center)
+        bg: .Some(p.surface)
+        hover_bg: .Some(ui.Color.over_srgb(p.surface, p.text, 0.08))
+        color: .Some(p.text)
+        border_w: 2.0
+        border: .Some(p.subtle)
+        pressed_border: .Some(p.accent)
+        radius: 7.0
+        pad: ui.Insets.xy(12.0, 6.0)
+    })
+    v.row("gpu", ui.Box { h: .Fixed(LINK_H), gap: 12.0, align: .Center }) { mut v =>
+        v.button_box("open", "Open the GPU page", .Hug, .Fixed(32.0), button, .OpenGpu)
+        rv.widgets.note(mut v, "text", "The graphics card reports its temperature there.", dark)
+    }
+}
+
+/// The header of the other pages, without the range picker when there is no chart to change.
+priv fn draw_header(charts: bool, recorded: u64, minutes: u64, dark: bool, mut v: ui.View<Msg>) {
+    if charts {
+        rv.widgets.page_header(mut v, "Sensors", rv.widgets.range_note(recorded, minutes, interval_ms()), minutes, dark, |m| Msg.Range(m))
+        return
+    }
+    let st = text_style(mut v, 18.0, ui.FACE_SEMIBOLD, rv.widgets.palette(dark).text)
+    v.row("header", ui.Box { h: .Fixed(TITLE_H), align: .Center }) { mut v =>
+        v.text("title", "Sensors", st)
+        v.describe_heading()
+    }
+}
+
+priv fn draw_reading(s: State, r: rv.core.SensorReading, app: rv.desktop.Shared, store: rv.sampler.Store, size: ui.Size, gpu: bool, mut v: ui.View<Msg>) {
+    let dark = rv.desktop.Shared.dark(app)
+    let os = std.os.target()
+    let room = size.h - AROUND_ROWS - (if gpu { LINK_H + 10.0 } else { 0.0 })
+    match r.battery {
+        .Some(b) => { draw_battery(b, app, store, size.w, mut v); room -= BATTERY_H }
+        .None => { rv.widgets.note(mut v, "no_battery", no_battery_text(os), dark); room -= 26.0 }
+    }
+    if r.temperatures.len() > 0 {
+        draw_temperatures(s, r.temperatures, room, size.w, app, store, mut v)
+        return
+    }
+    let p = rv.widgets.palette(dark)
+    let back = v.style(ui.Style { bg: .Some(p.surface), radius: 8.0 })
+    let ink = text_style(mut v, 13.0, ui.FACE_REGULAR, p.text)
+    v.col("empty", ui.Box { gap: 6.0, pad: ui.Insets.all(14.0), style: back }) { mut v =>
+        rv.widgets.section(mut v, "title", "No temperatures to show", dark)
+        v.text_box("why", no_temperatures_text(os), .Fill, .Hug, ink)
+    }
+}
+
+pub fn draw(s: State, app: rv.desktop.Shared, store: rv.sampler.Store, mut v: ui.View<Msg>) {
+    let dark = rv.desktop.Shared.dark(app)
+    let size = rv.desktop.views.overview.content(mut v)
+    let gpu = gpu_has_temperature(store)
+    let reading = rv.sampler.Store.sensors(store)
+    let charts = false
+    if reading is .Ready { value } { charts = value.battery is .Some(_) || value.temperatures.len() > 0 }
+    // The battery series gets one point per reading, a gap when there is no battery.
+    let recorded = rv.sampler.History.len(rv.sampler.Store.battery_history(store))
+    rv.widgets.page(mut v) { mut v =>
+        draw_header(charts, recorded, app.chart_minutes, dark, mut v)
+        match reading {
+            .Loading => rv.widgets.metric_state(mut v, "state", .Loading, dark)
+            .Stale { .. } => rv.widgets.metric_state(mut v, "state", .Stale, dark)
+            .Unavailable { reason } => rv.widgets.metric_state(mut v, "state", .Unavailable { reason }, dark)
+            .Ready { value } => draw_reading(s, value, app, store, size, gpu, mut v)
+        }
+        if gpu { draw_gpu_link(mut v, dark) }
+    }
+}
+
+pub fn on(mut s: State, mut app: rv.desktop.Shared, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     match move msg {
-        .Poke => s.pokes += 1,
+        .Range(m) => app.chart_minutes = m
+        .ListPage(n) => s.list_page = n
+        // The button disappears with its page, so the focus goes to the sidebar entry.
+        .OpenGpu => {
+            app.page = .Gpu
+            cmds.focus(rv.desktop.nav_id(rv.desktop.page_index(.Gpu)))
+        }
     }
 }

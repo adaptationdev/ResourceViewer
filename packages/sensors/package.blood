@@ -1,9 +1,32 @@
 /// `rv.sensors`: temperatures where a normal user can read them, and battery state.
-/// F00 ships the stub; F11 (docs/plan/features/F11-sensors.md) fills in the readers.
+/// Readers: Linux `/sys/class/hwmon` and `/sys/class/power_supply`; Windows
+/// `GetSystemPowerStatus`; macOS IOKit power sources. Decoders are pure functions.
 Package {
     name: "rv.sensors"
     version: "0.1.0"
     caps: [.Fs]
     deps: [Dep { name: "rv.core" }]
-    ffi: Ffi { symbols: [] }
+    ffi: Ffi {
+        symbols: [
+            "CFArrayGetCount",
+            "CFArrayGetValueAtIndex",
+            "CFBooleanGetTypeID",
+            "CFBooleanGetValue",
+            "CFDictionaryGetTypeID",
+            "CFDictionaryGetValue",
+            "CFGetTypeID",
+            "CFNumberGetTypeID",
+            "CFNumberGetValue",
+            "CFRelease",
+            "CFStringCreateWithCString",
+            "CFStringGetCString",
+            "CFStringGetTypeID",
+            "GetLastError",
+            "GetSystemPowerStatus",
+            "IOPSCopyPowerSourcesInfo",
+            "IOPSCopyPowerSourcesList",
+            "IOPSGetPowerSourceDescription",
+        ]
+        macos: Link { frameworks: ["IOKit", "CoreFoundation"] }
+    }
 }

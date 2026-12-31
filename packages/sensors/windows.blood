@@ -1,0 +1,78 @@
+/// Windows battery from `GetSystemPowerStatus`. Layout and constants are those of
+/// `SYSTEM_POWER_STATUS` in Windows SDK 10.0.26100 `winbase.h`: four `BYTE`s (AC line, battery
+/// flag, percentage, system flag) and two `DWORD`s (seconds left, seconds of a full charge).
+///
+/// Windows has no documented call that gives a normal program the CPU temperature, so the
+/// temperature list is empty. Windows adds up several batteries by itself.
+namespace rv.sensors
+
+/// `sizeof(SYSTEM_POWER_STATUS)`.
+priv const WIN_POWER_BYTES: u64 = 12
+priv const WIN_OFF_AC: u64 = 0
+priv const WIN_OFF_FLAG: u64 = 1
+priv const WIN_OFF_PERCENT: u64 = 2
+priv const WIN_OFF_SECONDS: u64 = 4
+priv const WIN_AC_OFFLINE: u8 = 0
+priv const WIN_AC_ONLINE: u8 = 1
+priv const WIN_FLAG_CHARGING: u8 = 0x08
+priv const WIN_FLAG_NO_BATTERY: u8 = 0x80
+/// The flag byte and the percentage use 255 for "unknown".
+priv const WIN_UNKNOWN: u8 = 0xFF
+priv const WIN_SECONDS_UNKNOWN: u32 = 0xFFFFFFFF
+priv const WIN_ERROR_ACCESS_DENIED: u32 = 5
+
+/// Foreign calls for the Windows reading. The program root provides this service.
+pub shareable extern service WinOs {
+    @target(os: "windows")
+    priv fn get_last_error() -> u32 = "GetLastError";
+    @target(os: "windows")
+    priv fn get_system_power_status(@ptr mut status: [u8]) -> i32 = "GetSystemPowerStatus";
+}
+
+/// The battery in a `SYSTEM_POWER_STATUS`, or `None` when Windows says that there is none.
+///
+/// `Battery.ratio` is not optional, so a battery whose percentage is unknown cannot be
+/// reported. It is `.Malformed`: a number would be invented, and `None` would say that the
+/// computer has no battery. The same goes for an unknown flag byte with an unknown percentage.
+/// The lane reads again 10 seconds later, so a battery that settles soon appears.
+pub fn decode_power_status(b: [u8]) -> Option<rv.core.Battery> fails { rv.core.CollectError } {
+    if b.len() != WIN_POWER_BYTES { fail .Malformed }
+    let ac = b[WIN_OFF_AC]
+    let flag = b[WIN_OFF_FLAG]
+    let percent = b[WIN_OFF_PERCENT]
+    // 255 also has the "no battery" bit, so "unknown" is checked first.
+    if flag != WIN_UNKNOWN && flag & WIN_FLAG_NO_BATTERY != 0 { return .None }
+    if percent > 100 { fail .Malformed }
+    let seconds = b[WIN_OFF_SECONDS].to_u32()
+        | (b[WIN_OFF_SECONDS + 1].to_u32() << 8)
+        | (b[WIN_OFF_SECONDS + 2].to_u32() << 16)
+        | (b[WIN_OFF_SECONDS + 3].to_u32() << 24)
+    let marked = flag & WIN_FLAG_CHARGING != 0
+    let charging: Option<bool> = if flag == WIN_UNKNOWN {
+        .None
+    } else if ac == WIN_AC_ONLINE {
+        .Some(marked)
+    } else if ac == WIN_AC_OFFLINE && !marked {
+        .Some(false)
+    } else {
+        // An unknown AC line, or a battery that charges with no AC line.
+        .None
+    }
+    .Some(rv.core.Battery {
+        ratio: percent.to_f32() / 100.0
+        charging
+        remaining_s: if seconds == WIN_SECONDS_UNKNOWN { .None } else { .Some(seconds) }
+    })
+}
+
+priv fn read_windows() -> rv.core.SensorReading needs { WinOs } fails { rv.core.CollectError } {
+    if !(std.os.target() is .Windows) { fail .Unsupported }
+    let status = std.bytes.Bytes.zeroed(WIN_POWER_BYTES)
+    let view = status.slice_mut(0, WIN_POWER_BYTES)
+    if WinOs.get_system_power_status(mut view) == 0 {
+        let code = WinOs.get_last_error()
+        if code == WIN_ERROR_ACCESS_DENIED { fail .Denied }
+        fail .Os { code: code.to_i64() }
+    }
+    rv.core.SensorReading { battery: decode_power_status(status.view_of())? }
+}

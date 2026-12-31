@@ -1,19 +1,22 @@
 namespace rv.sensors
 
-// F11 declares the foreign OS calls here as a `shareable extern service Os { ... }`
-// (one op per symbol, each tagged `@target(os: "...")`, mirrored in `ffi.symbols`
-// in package.blood). Blood 0.0.28 rejects an extern service with no functions, so
-// the F00 stub carries the wiring only: `ffi: Ffi { symbols: [] }` in the manifest.
-
-/// Live sensor collector (slow lane). F00 ships a stub that is unsupported on
-/// every OS; F11 adds the readers.
-pub layer Live: rv.core.Sensors needs { std.sys.Fs } {
+/// Live sensor collector (slow lane). An empty temperature list with no battery is a correct
+/// reading of a computer that offers neither. A read that failed is always an error.
+/// `remaining_s` is the time until the battery is empty, never the time until it is full.
+pub layer Live: rv.core.Sensors needs { std.sys.Fs, WinOs, DarwinOs } {
     fn read() -> rv.core.SensorReading fails { rv.core.CollectError } {
         match std.os.target() {
-            .Windows => fail .Unsupported,
-            .Linux => fail .Unsupported,
-            .MacOs => fail .Unsupported,
+            .Windows => read_windows()?,
+            .Linux => read_linux()?,
+            .MacOs => read_darwin()?,
             .Wasm => fail .Unsupported,
         }
     }
+}
+
+/// `now / full` from 0 to 1. A battery can report slightly more than its last full charge:
+/// that is a full battery. `None` when `full` is not positive or `now` is negative.
+fn level_ratio(now: f64, full: f64) -> Option<f32> {
+    if !(full > 0.0) || !(now >= 0.0) { return .None }
+    .Some(if now >= full { 1.0 } else { (now / full).to_f32() })
 }

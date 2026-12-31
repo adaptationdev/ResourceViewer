@@ -1,0 +1,249 @@
+/// Every sensor here is made up. The tests drive the page through the real shell, with a
+/// store fed by hand.
+namespace rv.desktop.views.sensors
+
+const SECOND: u64 = 1_000_000_000
+
+fn temp(label: str, celsius: f32) -> rv.core.Temperature { rv.core.Temperature { label: label.clone(), celsius } }
+
+fn many(n: u64) -> Vec<rv.core.Temperature> { [temp("chip temp${i} @ board.${i}", 30.0 + i.to_f32() * 0.5) for i in 0..n] }
+
+/// Applies one reading at second `at`, as the main loop does.
+fn feed(mut a: rv.desktop.State, at: u64, temperatures: Vec<rv.core.Temperature>, battery: Option<rv.core.Battery>) {
+    let reading = rv.core.SensorReading { temperatures: temperatures.clone(), battery }
+    rv.sampler.Store.apply(mut a.store, .Sensors(reading), at * SECOND)
+}
+
+fn app_new() -> rv.desktop.State {
+    let a = rv.desktop.State.new()
+    a.shared.page = .Sensors
+    a
+}
+
+fn app_with(temperatures: Vec<rv.core.Temperature>, battery: Option<rv.core.Battery>) -> rv.desktop.State {
+    let a = app_new()
+    feed(mut a, 10, temperatures, battery)
+    a
+}
+
+fn step_on(mut s: rv.desktop.State, move msg: rv.desktop.Msg, move cmds: ui.Cmds<rv.desktop.Msg>) -> ui.Cmds<rv.desktop.Msg> {
+    rv.desktop.on(mut s, move msg, mut cmds)
+    cmds
+}
+
+fn show(mut w: ui.Scene<rv.desktop.Msg>, a: rv.desktop.State) {
+    let sh = ui.FakeShell {}
+    w.invalidate()
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, rv.desktop.draw)
+}
+
+fn open_at(a: rv.desktop.State, width: f32, height: f32) -> ui.Scene<rv.desktop.Msg> {
+    let w = ui.Scene.new<rv.desktop.Msg>(width, height)
+    w.prefer(.Instant)
+    show(mut w, a)
+    w
+}
+
+fn press(mut w: ui.Scene<rv.desktop.Msg>, mut a: rv.desktop.State, key: ui.KeyIn) {
+    w.input_with(mut a, .Key { key }, rv.desktop.draw, step_on)
+    show(mut w, a)
+}
+
+/// Presses Tab until `id` has the focus, as a person would.
+fn tab_to(mut w: ui.Scene<rv.desktop.Msg>, mut a: rv.desktop.State, id: ui.Id) -> bool {
+    for _ in 0..20u64 {
+        if w.focused() == id { return true }
+        press(mut w, mut a, .Tab)
+    }
+    false
+}
+
+fn page() -> ui.Id { ui.key("root").child("content").child("sensors").child("page").child("body") }
+fn card() -> ui.Id { page().child("battery").child("facts") }
+fn list() -> ui.Id { page().child("temperatures") }
+fn row(label: str) -> ui.Id { list().child(label) }
+fn there(w: ui.Scene<rv.desktop.Msg>, id: ui.Id) -> bool { w.rect_of(id) is .Some(_) }
+fn rect(w: ui.Scene<rv.desktop.Msg>, id: ui.Id) -> ui.Rect { w.rect_of(id) ?? ui.Rect.zero() }
+fn say(w: ui.Scene<rv.desktop.Msg>, id: ui.Id) -> str { w.a11y.speak(id) }
+
+test "a desktop PC without a battery shows no battery card and no error" {
+    let w = open_at(app_with([], .None), 800.0, 560.0)
+    assert !there(w, page().child("battery"))
+    assert !there(w, page().child("state"))
+    assert !there(w, list())
+    // No chart, so no range to pick.
+    assert !there(w, page().child("header").child("range"))
+    assert say(w, page().child("no_battery")).contains("no battery")
+    assert say(w, page().child("empty").child("title")).contains("No temperatures to show")
+    let why = rect(w, page().child("empty").child("why"))
+    assert why.h > 0.0 && why.right() <= 781.0 && why.bottom() <= 541.0
+}
+
+test "a failed read looks different from a correct empty one, and says why" {
+    let a = app_with([], .None)
+    rv.sampler.Store.apply(mut a.store, .Failed { metric: .Sensors, error: .Malformed }, 20 * SECOND)
+    let w = open_at(a, 800.0, 560.0)
+    let state = page().child("state").child("content")
+    assert say(w, state.child("title")).contains("Not available")
+    assert say(w, state.child("message")).contains("Malformed")
+    assert !there(w, page().child("empty"))
+    assert !there(w, page().child("no_battery"))
+}
+
+test "loading and stale show no values" {
+    let a = app_new()
+    let w = open_at(a, 800.0, 560.0)
+    assert say(w, page().child("state").child("label")).contains("Loading")
+    feed(mut a, 10, many(3), .Some(rv.core.Battery { ratio: 0.5 }))
+    show(mut w, a)
+    assert there(w, card()) && there(w, list())
+    rv.sampler.Store.tick(mut a.store, 100 * SECOND)
+    show(mut w, a)
+    assert say(w, page().child("state").child("content").child("title")).contains("Stale")
+    assert !there(w, card()) && !there(w, list()) && !there(w, page().child("empty"))
+}
+
+test "missing temperatures are explained for Windows and macOS, without a promise" {
+    let win = no_temperatures_text(.Windows)
+    assert win.contains("read without errors") && win.contains("Windows") && win.contains("CPU temperature")
+    let mac = no_temperatures_text(.MacOs)
+    assert mac.contains("read without errors") && mac.contains("macOS") && mac.contains("CPU temperature")
+    // On Linux an empty list can also mean that the sensors failed beside a working battery.
+    assert !no_temperatures_text(.Linux).contains("without errors")
+    assert no_battery_text(.Linux).contains("can be read")
+    let w = open_at(app_with([], .None), 800.0, 560.0)
+    assert say(w, page().child("empty").child("why")).contains(no_temperatures_text(std.os.target())[0..40])
+}
+
+test "the battery card tells level, state and time in words" {
+    let a = app_with([], .Some(rv.core.Battery { ratio: 0.63, charging: .Some(false), remaining_s: .Some(7830) }))
+    let w = open_at(a, 800.0, 560.0)
+    assert say(w, card().child("level").child("value")).contains("63%  ok")
+    assert say(w, card().child("state").child("value")).contains("Not charging")
+    assert say(w, card().child("left").child("value")).contains("About 2 h 10 m")
+    assert !there(w, page().child("no_battery"))
+    // Unknown values are said to be unavailable.
+    feed(mut a, 20, [], .Some(rv.core.Battery { ratio: 0.2 }))
+    show(mut w, a)
+    assert say(w, card().child("state").child("value")).contains("Not available")
+    assert say(w, card().child("left").child("value")).contains("Not available")
+    assert say(w, card().child("level").child("value")).contains("20%  warning")
+    feed(mut a, 30, [], .Some(rv.core.Battery { ratio: 0.1, charging: .Some(false) }))
+    show(mut w, a)
+    assert say(w, card().child("level").child("value")).contains("10%  danger")
+    // While it charges, a low level is no warning.
+    feed(mut a, 40, [], .Some(rv.core.Battery { ratio: 0.1, charging: .Some(true) }))
+    show(mut w, a)
+    assert say(w, card().child("level").child("value")).contains("10%  ok")
+    assert say(w, card().child("state").child("value")).contains("Charging")
+    assert time_left_text(.Some(59)) == "Less than a minute"
+    assert time_left_text(.Some(60)) == "About 1 m"
+}
+
+test "each row says its name, value and place" {
+    let w = open_at(app_with([temp("coretemp Core 2 @ coretemp.0", 52.0), temp("odd", -4.5)], .None), 800.0, 560.0)
+    assert say(w, row("coretemp Core 2 @ coretemp.0")).contains("coretemp Core 2, 52.0 degrees Celsius, on coretemp.0")
+    assert say(w, row("odd")).contains("odd, -4.5 degrees Celsius")
+    assert say(w, page().child("temperatures_title")).contains("Temperatures")
+    assert say(w, page().child("scale")).contains("-50.0 to 100.0")
+    let (name, place) = split_label("a @ b @ c")
+    assert name == "a @ b" && place == "c"
+}
+
+test "a long list is cut into pages that the keyboard can turn" {
+    let a = app_with(many(300), .Some(rv.core.Battery { ratio: 0.5 }))
+    let w = open_at(a, 800.0, 560.0)
+    let next = list().child("pages").child("next").child(rv.widgets.ACTION)
+    let previous = list().child("pages").child("previous").child(rv.widgets.ACTION)
+    let built = built_rows(w)
+    assert built >= 3 && built <= 12
+    assert there(w, row(label_of(0)))
+    assert say(w, next).contains("Next temperatures")
+    assert tab_to(mut w, mut a, next)
+    assert w.focus_visible()
+    press(mut w, mut a, .Enter)
+    assert a.sensors.list_page == 1
+    assert !there(w, row(label_of(0))) && there(w, row(label_of(built)))
+    // Previous wraps around from the first page to the last one.
+    assert tab_to(mut w, mut a, previous)
+    press(mut w, mut a, .Enter)
+    press(mut w, mut a, .Enter)
+    assert there(w, row(label_of(299)))
+    // A shorter reading pulls the list back to a page that exists.
+    feed(mut a, 20, many(2), .None)
+    show(mut w, a)
+    assert there(w, row(label_of(0))) && !there(w, list().child("pages"))
+}
+
+test "the range picker changes the charts of every page" {
+    let a = app_with(many(1), .None)
+    let w = open_at(a, 800.0, 560.0)
+    let five = page().child("header").child("range").child("m5").child(rv.widgets.ACTION)
+    assert tab_to(mut w, mut a, five)
+    press(mut w, mut a, .Space)
+    assert a.shared.chart_minutes == 5
+    assert say(w, page().child("header").child("note")).contains("Recorded: 10 s of 5 m")
+}
+
+fn built_rows(w: ui.Scene<rv.desktop.Msg>) -> u64 {
+    let n: u64 = 0
+    for i in 0..300u64 { if there(w, row(label_of(i))) { n += 1 } }
+    n
+}
+
+fn label_of(i: u64) -> str { "chip temp${i} @ board.${i}" }
+
+test "the GPU link appears only with a temperature to show, and moves the focus" {
+    let a = app_with([], .None)
+    let link = page().child("gpu").child("open")
+    let w = open_at(a, 800.0, 560.0)
+    assert !there(w, link)
+    let gpus = rv.core.GpuReading { taken_ns: 10 * SECOND, gpus: [rv.core.Gpu { name: "Made-up GPU" }] }
+    rv.sampler.Store.apply(mut a.store, .Gpus(gpus.clone()), 10 * SECOND)
+    show(mut w, a)
+    assert !there(w, link)
+    gpus.gpus[0].celsius = .Some(48.0)
+    rv.sampler.Store.apply(mut a.store, .Gpus(gpus.clone()), 12 * SECOND)
+    show(mut w, a)
+    assert say(w, link).contains("Open the GPU page")
+    assert tab_to(mut w, mut a, link)
+    press(mut w, mut a, .Enter)
+    assert a.shared.page is .Gpu
+    assert w.focused() == rv.desktop.nav_id(5)
+}
+
+test "charts keep gaps, end at the range, and share one honest scale" {
+    let a = app_new()
+    for i in 0..20u64 {
+        let t: Vec<rv.core.Temperature> = if i == 17 { [] } else { [temp("x", 40.0 + i.to_f32())] }
+        feed(mut a, 10 + i * 10, t, .None)
+    }
+    let h = rv.sampler.Store.temperature_history(a.store, "x") ?? rv.sampler.History.with_capacity(1)
+    // One minute is six samples of the ten-second lane.
+    let data = newest(h, 1)
+    assert data.len() == 6
+    assert data[3] is .None
+    assert data[5] == .Some(59.0)
+    assert newest(h, 5).len() == 20
+    assert temperature_scale([data.clone()]) == (0.0, 100.0)
+    assert temperature_scale([data.clone(), [.Some(-1.0), .None]]) == (-50.0, 100.0)
+    assert temperature_scale([[.Some(120.0)]]) == (0.0, 150.0)
+}
+
+test "everything fits the smallest and a large window" {
+    for (width, height) in [(800.0f32, 560.0f32), (1000.0f32, 640.0f32), (1500.0f32, 900.0f32)] {
+        for n in [1u64, 5u64, 60u64] {
+            let a = app_with(many(n), .Some(rv.core.Battery { ratio: 0.05, remaining_s: .Some(900) }))
+            let gpus = rv.core.GpuReading { gpus: [rv.core.Gpu { name: "Made-up GPU", celsius: .Some(48.0) }] }
+            rv.sampler.Store.apply(mut a.store, .Gpus(gpus), 10 * SECOND)
+            let w = open_at(a, width, height)
+            for part in ["battery", "temperatures", "scale", "gpu"] {
+                let r = rect(w, page().child(part))
+                assert r.h > 0.0 && r.right() <= width - 19.0 && r.bottom() <= height - 19.0
+            }
+            let left = rect(w, card().child("left"))
+            assert left.h > 0.0 && left.right() <= rect(w, page().child("battery").child("history")).x
+            assert there(w, row(label_of(0)))
+        }
+    }
+}
