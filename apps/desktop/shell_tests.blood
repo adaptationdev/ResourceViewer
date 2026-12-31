@@ -384,3 +384,10 @@ test "a resize waits for the main loop, which knows the display" {
     assert app.shared.resized == .Some(ui.Size { w: 1920.0, h: 1009.0 })
     assert app.shared.settings.window_w == 1000
 }
+
+test "only --version on its own asks for the version" {
+    assert wants_version(["--version"])
+    assert !wants_version([])
+    assert !wants_version(["--version", "x"])
+    assert !wants_version(["--help"])
+}

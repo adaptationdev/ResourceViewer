@@ -6,6 +6,21 @@ namespace rv.desktop
 /// Longest time between two drains of the sampler channel.
 const DRAIN_MS: u64 = 100
 
+/// What `--version` prints. The version is the one in `package.blood`.
+const VERSION: str = "rv.desktop 0.1.0"
+
+/// Only `--version` on its own asks for the version; anything else opens the window.
+fn wants_version(words: [str]) -> bool {
+    words.len() == 1 && words[0] == "--version"
+}
+
+/// A release build on Windows has no console, so the line shows only where the output is redirected.
+fn print_version() -> u8 needs { std.sys.Stdio } {
+    try { let _ = std.sys.Stdio.write_out_or_broken_pipe("${VERSION}\n")?; 0 } catch {
+        e => { std.sys.Stdio.eprintln("rv.desktop: cannot write output: $e"); 1 },
+    }
+}
+
 /// `Runner.next` hands the draw callback the window id; the shell draws the
 /// same tree for the one window it manages.
 fn draw_window(_id: ui.app.Main, s: State, mut v: ui.View<Msg>) {
@@ -51,6 +66,7 @@ pub fn main() -> u8 {
         rv.cpu.Live, rv.memory.Live, rv.disk.Live, rv.disk.volumes.Live,
         rv.network.Live, rv.processes.Live, rv.processes.control.Live, rv.gpu.Live, rv.sensors.Live,
     } {
+        if wants_version(std.os.args()) { return print_version() }
         let r = ui.app.Runner.open<ui.app.Main, Msg>()
         if r.open_error_count() > 0 {
             let n = r.open_error_count()
