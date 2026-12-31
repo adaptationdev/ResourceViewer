@@ -1,27 +1,162 @@
-/// Disk page stub: read and write rate per device, and a usage bar per volume.
-/// F08 (docs/plan/features/F08-metric-views.md) owns this view;
-/// F00 ships only the shape the shell connects to.
+/// Disk page: read and write rate per disk with a chart of the selected one, and a usage bar
+/// per volume. Disks and volumes are two metrics: one can fail while the other works.
 namespace rv.desktop.views.disk
 
 @derive(Copy, Eq, Show)
-pub enum Msg { Poke }
+pub enum Msg {
+    Range(u64)
+    /// The `ui.Id` bits of a disk's name. Messages are plain data, so they cannot hold the name.
+    Pick(u64)
+    DiskPage(u64)
+    VolumePage(u64)
+}
 
 @derive(Copy)
-pub struct State { pub pokes: u64 = 0 }
+pub struct State {
+    pub picked: Option<u64> = .None
+    /// The page of the disk list, once the user has turned one.
+    pub disk_page: Option<u64> = .None
+    pub volume_page: u64 = 0
+}
 
-pub fn draw(s: State, app: rv.desktop.Shared, _store: rv.sampler.Store, mut v: ui.View<Msg>) {
-    let t = rv.widgets.palette(rv.desktop.Shared.dark(app))
-    let title = v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_SEMIBOLD) })
-    let muted = v.style(ui.Style { color: .Some(t.muted) })
-    v.col("disk", ui.Box { gap: 8.0 }) { mut v =>
-        v.text("title", "Disk", title)
-        v.text("stub", "Stub view: F08 draws read/write rates per device and a usage bar per volume.", muted)
-        v.text("pokes", "routed messages: ${s.pokes}", ui.StyleId.none())
+const VOLUME_ROW_H: f32 = 26.0
+
+/// The disk to chart: the picked one while it is listed, otherwise the one that has moved the
+/// most bytes since the system started counting. Totals only grow, so the choice is steady.
+pub fn selected(picked: Option<u64>, devices: [rv.core.DiskCounters]) -> Option<u64> {
+    if picked is .Some(want) {
+        for i in 0..devices.len() { if ui.key(devices[i].name).bits == want { return .Some(i) } }
+    }
+    let best: Option<u64> = .None
+    let most: u64 = 0
+    for i in 0..devices.len() {
+        let moved = devices[i].read_bytes.saturating_add(devices[i].write_bytes)
+        if best is .None || moved > most { best = .Some(i); most = moved }
+    }
+    best
+}
+
+/// Used share of a volume, NaN when its numbers contradict each other.
+pub fn volume_ratio(vol: rv.core.Volume) -> f32 {
+    if vol.total == 0 || vol.available > vol.total { return std.f32.NAN }
+    ((vol.total - vol.available).to_f64() / vol.total.to_f64()).to_f32()
+}
+
+/// Rows each list gains when the page is higher than in the smallest window.
+fn extra_rows(h: f32) -> u64 { (std.num.max<f32>(h - 520.0, 0.0) / 120.0).to_u64() }
+
+fn rate(history: Option<rv.sampler.History>) -> str {
+    match history {
+        .Some(h) => rv.desktop.views.overview.latest(h, .BytesPerSecond)
+        .None => "no data yet"
     }
 }
 
-pub fn on(mut s: State, mut _app: rv.desktop.Shared, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+pub fn draw(s: State, app: rv.desktop.Shared, store: rv.sampler.Store, mut v: ui.View<Msg>) {
+    let dark = rv.desktop.Shared.dark(app)
+    let size = rv.desktop.views.overview.content(mut v)
+    let reading = rv.sampler.Store.disk(store)
+    let at: Option<u64> = match reading {
+        .Ready { value } => selected(s.picked, value.devices)
+        _ => .None
+    }
+    let read: Option<rv.sampler.History> = .None
+    let write: Option<rv.sampler.History> = .None
+    if reading is .Ready { value } && at is .Some(i) {
+        read = rv.sampler.Store.disk_read_history(store, value.devices[i].name)
+        write = rv.sampler.Store.disk_write_history(store, value.devices[i].name)
+    }
+    let recorded = if read is .Some(h) { rv.sampler.History.len(h) } else { 0 }
+    rv.widgets.page(mut v) { mut v =>
+        rv.widgets.page_header(mut v, "Disk", rv.widgets.range_note(recorded, app.chart_minutes, app.settings.fast_ms), app.chart_minutes, dark, |m| Msg.Range(m))
+        match reading {
+            .Loading => rv.widgets.metric_state(mut v, "state", .Loading, dark)
+            .Unavailable { reason } => rv.widgets.metric_state(mut v, "state", .Unavailable { reason }, dark)
+            .Stale { .. } => rv.widgets.metric_state(mut v, "state", .Stale, dark)
+            .Ready { value } => match at {
+                .None => rv.widgets.note(mut v, "none", "No disks found", dark)
+                .Some(i) => {
+                    draw_chart(app, value.devices[i], read, write, size, mut v)
+                    draw_disks(s, store, value.devices, i, size, dark, mut v)
+                }
+            }
+        }
+        rv.widgets.section(mut v, "volumes_title", "Volumes", dark)
+        match rv.sampler.Store.volumes(store) {
+            .Loading => rv.widgets.metric_state(mut v, "volumes_state", .Loading, dark)
+            .Unavailable { reason } => rv.widgets.metric_state(mut v, "volumes_state", .Unavailable { reason }, dark)
+            .Stale { .. } => rv.widgets.metric_state(mut v, "volumes_state", .Stale, dark)
+            .Ready { value } => draw_volumes(s, value.volumes, size, dark, mut v)
+        }
+    }
+}
+
+fn draw_chart(app: rv.desktop.Shared, device: rv.core.DiskCounters, read: Option<rv.sampler.History>, write: Option<rv.sampler.History>, size: ui.Size, mut v: ui.View<Msg>) {
+    let dark = rv.desktop.Shared.dark(app)
+    let reads: Vec<Option<f32>> = if read is .Some(h) { rv.desktop.views.overview.points(h, app) } else { [] }
+    let writes: Vec<Option<f32>> = if write is .Some(h) { rv.desktop.views.overview.points(h, app) } else { [] }
+    rv.widgets.section(mut v, "device", device.name, dark)
+    let _ = rv.widgets.chart(mut v, "activity", reads, writes, rv.widgets.ChartSpec {
+        title: "Activity of ${device.name}", unit: .BytesPerSecond, first: "Read", second: "Write"
+        span: rv.widgets.range_points(app.chart_minutes, app.settings.fast_ms)
+        span_s: app.chart_minutes * 60, dark, outer: size.w
+        height: std.num.clamp<f32>(size.h - 420.0, 100.0, 260.0)
+    })
+    // The sampler keeps no busy-time series yet, so there is no share to show even where the system counts it.
+    rv.widgets.note(mut v, "busy", if device.busy_ns is .None { "Busy time: not reported by this system" } else { "Busy time: not shown in this version" }, dark)
+}
+
+fn draw_disks(s: State, store: rv.sampler.Store, devices: [rv.core.DiskCounters], at: u64, size: ui.Size, dark: bool, mut v: ui.View<Msg>) {
+    let per = rv.widgets.rows_per_page(devices.len(), extra_rows(size.h) + 3)
+    let pages = rv.widgets.page_count(devices.len(), per)
+    let page = rv.widgets.list_page(s.disk_page, at, per, pages)
+    v.col("disks", ui.Box { gap: 0.0 }) { mut v =>
+        for i in page * per..std.num.min<u64>((page + 1) * per, devices.len()) {
+            let name = devices[i].name
+            let details = [
+                "read ${rate(rv.sampler.Store.disk_read_history(store, name))}",
+                "write ${rate(rv.sampler.Store.disk_write_history(store, name))}",
+            ]
+            rv.widgets.choice_row(mut v, "disk${i}", name, details, size.w, i == at, .Pick(ui.key(name).bits), dark)
+        }
+        rv.widgets.pager(mut v, "disk_pages", "disks", page, pages, dark, |p| Msg.DiskPage(p))
+    }
+}
+
+fn draw_volumes(s: State, volumes: [rv.core.Volume], size: ui.Size, dark: bool, mut v: ui.View<Msg>) {
+    if volumes.len() == 0 { rv.widgets.note(mut v, "volumes_none", "No volumes found", dark); return }
+    let per = rv.widgets.rows_per_page(volumes.len(), extra_rows(size.h) + 3)
+    let pages = rv.widgets.page_count(volumes.len(), per)
+    let page = std.num.min<u64>(s.volume_page, pages - 1)
+    let p = rv.widgets.palette(dark)
+    let font = ui.Font.sized(12.0, ui.FACE_MEDIUM)
+    let name_st = v.style(ui.Style { font, color: .Some(p.text) })
+    let size_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(p.muted) })
+    // The bar with its text needs 280 points, the free space 180, the gaps 20.
+    let name_w = std.num.max<f32>(size.w - 480.0, 60.0)
+    v.col("volumes", ui.Box { gap: 0.0 }) { mut v =>
+        for i in page * per..std.num.min<u64>((page + 1) * per, volumes.len()) {
+            let vol = volumes[i]
+            let title = if vol.filesystem.len() > 0 { "${vol.mount} (${vol.filesystem})" } else { vol.mount.clone() }
+            let shown = rv.widgets.fit_text(mut v, title, font, name_w)
+            v.row("volume${i}", ui.Box { h: .Fixed(VOLUME_ROW_H), gap: 10.0, align: .Center }) { mut v =>
+                v.row("name", ui.Box { w: .Fixed(name_w) }) { mut v =>
+                    v.text("text", shown, name_st)
+                    v.describe_label(title)
+                }
+                v.row("bar", ui.Box { w: .Fixed(280.0) }) { mut v => rv.widgets.usage_bar(mut v, "use", volume_ratio(vol), 0.70, 0.90, dark) }
+                v.text("free", "${rv.widgets.format_bytes(vol.available)} free of ${rv.widgets.format_bytes(vol.total)}", size_st)
+            }
+        }
+        rv.widgets.pager(mut v, "volume_pages", "volumes", page, pages, dark, |p| Msg.VolumePage(p))
+    }
+}
+
+pub fn on(mut s: State, mut app: rv.desktop.Shared, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
     match move msg {
-        .Poke => s.pokes += 1,
+        .Range(m) => app.chart_minutes = m
+        .Pick(id) => s.picked = .Some(id)
+        .DiskPage(p) => s.disk_page = .Some(p)
+        .VolumePage(p) => s.volume_page = p
     }
 }

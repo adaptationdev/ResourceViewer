@@ -1,0 +1,178 @@
+/// The parts the metric pages share: the page frame and its header, a card that opens a page,
+/// a selectable list row, and paging for long lists.
+///
+/// The engine scrolls with the wheel only and does not bring a focused control into view, so
+/// lists are cut into pages that fit the smallest window instead of relying on scrolling.
+namespace rv.widgets
+
+/// `text` cut to about `max_w` points, with an ellipsis. The cut assumes even letter widths
+/// and leaves a margin for wide ones.
+pub fn fit_text<Msg>(mut v: ui.View<Msg>, text: str, font: ui.Font, max_w: f32) -> str {
+    let w = v.measure_text(text, font)
+    if !(w > max_w) || text.len() == 0 { return text.clone() }
+    let keep = (text.len().to_f32() * std.num.max<f32>(max_w, 0.0) * 0.92 / w).to_u64()
+    let cut = text.floor_char_boundary(if keep > 2 { keep - 2 } else { 0 })
+    "${text[0..cut].trim()}…"
+}
+
+/// A page body: a column that the wheel can scroll when the window is too small for it.
+pub fn page<Msg>(mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> ()) {
+    v.scroll("page", ui.Box { h: .Fill }) { mut v =>
+        v.col("body", ui.Box { gap: 10.0 }) { mut v => body(mut v) }
+    }
+}
+
+/// Title and range picker on one line, with what the charts cover between them.
+pub fn page_header<Msg>(mut v: ui.View<Msg>, title: str, note: str, minutes: u64, dark: bool, pick: |u64| -> Msg) {
+    let p = palette(dark)
+    let title_st = v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD), color: .Some(p.text) })
+    let note_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(p.muted) })
+    v.row("header", ui.Box { h: .Fixed(32.0), gap: 12.0, align: .Center }) { mut v =>
+        v.text("title", title, title_st)
+        v.describe_heading()
+        v.space()
+        v.text("note", note, note_st)
+        range_picker(mut v, "range", minutes, dark, pick)
+    }
+}
+
+/// A section title inside a page.
+pub fn section<Msg>(mut v: ui.View<Msg>, key: str, title: str, dark: bool) {
+    let st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(palette(dark).text) })
+    v.text(key, title, st)
+    v.describe_heading()
+}
+
+/// One line of secondary text.
+pub fn note<Msg>(mut v: ui.View<Msg>, key: str, text: str, dark: bool) {
+    let st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(palette(dark).muted) })
+    v.text(key, text, st)
+}
+
+/// Why a metric has no value, in a few words.
+pub fn reason_label(reason: rv.core.CollectError) -> str {
+    match reason {
+        .Unsupported => "not supported on this system"
+        .Denied => "access denied"
+        .Gone => "the source disappeared"
+        .Malformed => "unreadable data"
+        .Os { code } => "system error ${code}"
+    }
+}
+
+/// Height of `metric_card`.
+pub const CARD_H: f32 = 132.0
+
+/// A summary card. `points` may be empty: then no chart is drawn. `value` is what the metric
+/// shows now, or the word for its state.
+pub struct MetricCard {
+    pub title: str
+    pub value: str
+    pub secondary: str = ""
+    pub points: Vec<Option<f32>> = []
+    pub unit: Unit = .Plain
+    pub scale: ChartScale = .Auto { axis: Axis { lo: 0.0, hi: 0.0 } }
+    /// Samples the whole width stands for. A shorter history fills only the newest part.
+    pub span: u64 = 0
+}
+
+/// A card that is one button. A screen reader hears its title, value and secondary text.
+/// The focusable part is `key`, then `ACTION`.
+pub fn metric_card<Msg>(mut v: ui.View<Msg>, key: str, card: MetricCard, width: f32, move msg: Msg, dark: bool) {
+    let p = palette(dark)
+    let action = v.style(ui.Style {
+        bg: .Some(p.surface)
+        hover_bg: .Some(p.surface.mix_srgb(p.text, 0.06))
+        pressed_bg: .Some(p.surface.mix_srgb(p.text, 0.06))
+        border_w: FOCUS_W
+        border: .Some(p.surface)
+        pressed_border: .Some(p.accent)
+        radius: 9.0
+    })
+    let inner = std.num.max<f32>(width - 28.0, 20.0)
+    let small = ui.Font.sized(12.0, ui.FACE_MEDIUM)
+    let title_st = v.style(ui.Style { font: small, color: .Some(p.muted) })
+    let value_st = v.style(ui.Style { font: ui.Font.sized(19.0, ui.FACE_TABULAR_MONO), color: .Some(p.text) })
+    let secondary = fit_text(mut v, card.secondary, small, inner)
+    let spoken = if card.secondary.len() > 0 { "${card.title}: ${card.value}, ${card.secondary}" } else { "${card.title}: ${card.value}" }
+    v.stack(key, ui.Box { w: .Fixed(width), h: .Fixed(CARD_H) }) { mut v =>
+        v.button_box(ACTION, "", .Fill, .Fill, action, move msg)
+        v.describe_label(spoken)
+        v.describe_click_label("Open the page")
+        v.col("content", ui.Box { h: .Fill, gap: 3.0, pad: ui.Insets.xy(14.0, 11.0) }) { mut v =>
+            v.decorative()
+            v.text("title", card.title, title_st)
+            v.text("value", card.value, value_st)
+            v.text("secondary", secondary, title_st)
+            if card.points.len() > 0 {
+                let axis = unit_axis(card.points, [], card.unit, card.scale)
+                plot(mut v, "plot", card.points, [], axis, card.span, inner, 36.0, dark)
+            }
+        }
+    }
+}
+
+/// Height of `choice_row`.
+pub const ROW_H: f32 = 32.0
+
+/// One entry of a list where one is selected: a name and up to three aligned details.
+/// The focusable part is `key`, then `ACTION`.
+pub fn choice_row<Msg>(mut v: ui.View<Msg>, key: str, name: str, details: [str], width: f32, selected: bool, move msg: Msg, dark: bool) {
+    let p = palette(dark)
+    let font = ui.Font.sized(12.0, if selected { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
+    let hover = Option<ui.Color>.Some(p.text.with_alpha(0.08))
+    let action = v.style(focus_style(p, p.text, font, ui.Insets.zero(), hover))
+    let col_w: f32 = 118.0
+    let name_w = std.num.max<f32>(width - 40.0 - col_w * details.len().to_f32(), 40.0)
+    let shown = fit_text(mut v, name, font, name_w)
+    let spoken = name.clone()
+    for d in details { if d.len() > 0 { spoken.push(", "); spoken.push(d) } }
+    let name_st = v.style(ui.Style { font, color: .Some(p.text) })
+    let detail_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(if selected { p.text } else { p.muted }) })
+    v.stack(key, ui.Box { w: .Fixed(width), h: .Fixed(ROW_H) }) { mut v =>
+        v.button_box(ACTION, "", .Fill, .Fill, action, move msg)
+        v.describe_radio(selected)
+        v.describe_label(spoken)
+        v.row("content", ui.Box { h: .Fill, gap: 10.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+            v.decorative()
+            let ring = v.style(ui.Style { corners: .Capsule, border_w: 1.5, border: .Some(if selected { p.accent } else { p.subtle }) })
+            v.stack("mark", ui.Box { w: .Fixed(12.0), h: .Fixed(12.0), style: ring, pad: ui.Insets.all(3.0) }) { mut v =>
+                if selected {
+                    let dot = v.style(ui.Style { corners: .Capsule, bg: .Some(p.accent) })
+                    v.col("dot", ui.Box { w: .Fixed(6.0), h: .Fixed(6.0), style: dot }) { mut _v => }
+                }
+            }
+            v.row("name", ui.Box { w: .Fixed(name_w) }) { mut v => v.text("text", shown, name_st) }
+            for i in 0..details.len() {
+                v.row_ix(i, ui.Box { w: .Fixed(col_w - 10.0), justify: .End }) { mut v => v.text("text", details[i], detail_st) }
+            }
+        }
+    }
+}
+
+/// Rows to show where `room` rows and a pager fit. The pager is as high as a row, so a list
+/// with just one row more needs no pager.
+pub fn rows_per_page(count: u64, room: u64) -> u64 { if count <= room + 1 { room + 1 } else { room } }
+
+/// How many pages `count` rows need, at least one.
+pub fn page_count(count: u64, per_page: u64) -> u64 {
+    let per = std.num.max<u64>(per_page, 1)
+    std.num.max<u64>((count + per - 1) / per, 1)
+}
+
+/// The page of a list to show: the one the user turned to, otherwise the one with the selected
+/// row, so the selection is never out of sight by itself.
+pub fn list_page(turned: Option<u64>, selected: u64, per_page: u64, pages: u64) -> u64 {
+    std.num.min<u64>(turned ?? selected / std.num.max<u64>(per_page, 1), std.num.max<u64>(pages, 1) - 1)
+}
+
+/// Previous and next buttons for a list of several pages; nothing for a single page. Both
+/// wrap around, so neither ever disappears under the keyboard focus.
+pub fn pager<Msg>(mut v: ui.View<Msg>, key: str, what: str, at: u64, pages: u64, dark: bool, go: |u64| -> Msg) {
+    if pages < 2 { return }
+    v.row(key, ui.Box { h: .Fixed(32.0), gap: 8.0, align: .Center }) { mut v =>
+        pill(mut v, "previous", "Previous", "Previous ${what}", 84.0, false, go((at + pages - 1) % pages), dark)
+        note(mut v, "at", "Page ${at + 1} of ${pages}", dark)
+        pill(mut v, "next", "Next", "Next ${what}", 84.0, false, go((at + 1) % pages), dark)
+    }
+}

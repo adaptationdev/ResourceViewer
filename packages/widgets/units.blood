@@ -1,0 +1,56 @@
+/// What a chart's numbers mean: how they are written and which round limits its axis uses.
+namespace rv.widgets
+
+/// The unit of every sample in a chart. `Percent` samples are ratios, 0.5 being 50%.
+@derive(Copy, Eq, Show)
+pub enum Unit { Plain, Percent, BytesPerSecond, BitsPerSecond }
+
+/// Bits per second with decimal prefixes, as network speeds are sold. Negative and
+/// non-finite rates are an em dash, not zero.
+pub fn format_bits_per_second(bits_per_second: f64) -> str {
+    if !std.f64.is_finite(bits_per_second) || bits_per_second < 0.0 { return "—" }
+    let units = ["bit/s", "kbit/s", "Mbit/s", "Gbit/s", "Tbit/s"]
+    let scaled = bits_per_second
+    let i: u64 = 0
+    // 999.95 would be rounded up to "1000.0".
+    while i + 1 < 5 && scaled >= 999.95 {
+        scaled = scaled / 1000.0
+        i += 1
+    }
+    "${one_decimal(scaled)} ${units[i]}"
+}
+
+/// One sample with its unit. A value that is not a real number is an em dash.
+pub fn format_value(v: f32, unit: Unit) -> str {
+    match unit {
+        .Plain => format_sample(v)
+        .Percent => format_percent(v)
+        .BytesPerSecond => format_bytes_per_second(v.to_f64())
+        .BitsPerSecond => format_bits_per_second(v.to_f64())
+    }
+}
+
+/// The smallest 1, 2, 5, 10 ... 500 KiB, MiB or GiB that is at least `x`.
+pub fn nice_bytes(x: f32) -> f32 {
+    if !std.f32.is_finite(x) || !(x > 0.0) { return 1.0 }
+    let base: f32 = 1.0
+    while x / base > 500.0 { base = base * 1024.0 }
+    // Between 500 KiB and 1 MiB the ratio to the next unit is below one.
+    if x <= base { return base }
+    base * nice_ceil(x / base)
+}
+
+/// The axis for `unit`. Rates start at zero and never zoom in below 10 KiB/s or 100 kbit/s,
+/// so background noise does not look like heavy traffic.
+pub fn unit_axis(data: [Option<f32>], second: [Option<f32>], unit: Unit, scale: ChartScale) -> Axis {
+    if scale is .Fixed { .. } { return next_axis(data, second, scale) }
+    let hi: f32 = match series_bounds(data, second) {
+        .Some(b) => b.hi
+        .None => 0.0
+    }
+    match unit {
+        .Plain | .Percent => next_axis(data, second, scale)
+        .BytesPerSecond => Axis { lo: 0.0, hi: nice_bytes(std.num.max<f32>(hi, 10240.0)) }
+        .BitsPerSecond => Axis { lo: 0.0, hi: nice_ceil(std.num.max<f32>(hi, 100000.0)) }
+    }
+}

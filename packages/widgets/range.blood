@@ -1,0 +1,72 @@
+/// The time range that all charts share: how many samples it is, how much of it is recorded,
+/// and the picker that changes it.
+namespace rv.widgets
+
+/// The ranges the app offers, in minutes.
+pub const RANGES: [u64; 3] = [1, 5, 10]
+
+/// Samples in `minutes` when one is taken every `interval_ms`. At least 2.
+pub fn range_points(minutes: u64, interval_ms: u64) -> u64 {
+    let ms = if interval_ms == 0 { 1 } else { interval_ms }
+    std.num.max<u64>(minutes.saturating_mul(60000) / ms, 2)
+}
+
+/// The newest `count` samples, oldest first. Gaps are kept.
+pub fn tail(data: [Option<f32>], count: u64) -> Vec<Option<f32>> {
+    let n = data.len()
+    let from = if n > count { n - count } else { 0 }
+    data[from..n].to_vec()
+}
+
+/// Two series added sample by sample, lined up at their newest sample. A sample missing in
+/// either is missing in the sum. Before the shorter one began, the longer one stands alone.
+pub fn sum_series(a: [Option<f32>], b: [Option<f32>]) -> Vec<Option<f32>> {
+    let n = std.num.max<u64>(a.len(), b.len())
+    let out = Vec.with_capacity<Option<f32>>(n)
+    for i in 0..n {
+        let back = n - i
+        if back > a.len() { out.push(b[b.len() - back]); continue }
+        if back > b.len() { out.push(a[a.len() - back]); continue }
+        if a[a.len() - back] is .Some(x) && b[b.len() - back] is .Some(y) { out.push(.Some(x + y)) } else { out.push(.None) }
+    }
+    out
+}
+
+/// What the charts cover. While less than the range is recorded, it says how much there is.
+pub fn range_note(recorded: u64, minutes: u64, interval_ms: u64) -> str {
+    let want = format_duration(minutes.saturating_mul(60))
+    if recorded >= range_points(minutes, interval_ms) { return "Last ${want}" }
+    if recorded == 0 { return "Nothing recorded yet" }
+    "Recorded: ${format_duration(recorded.saturating_mul(interval_ms) / 1000)} of ${want}"
+}
+
+/// The 1, 5 or 10 minute picker. `pick` gets the minutes. Each choice is a radio button.
+/// The focusable part of choice `m` is `key`, then `m${m}`, then `ACTION`.
+pub fn range_picker<Msg>(mut v: ui.View<Msg>, key: str, minutes: u64, dark: bool, pick: |u64| -> Msg) {
+    v.row(key, ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
+        for m in RANGES {
+            let name = if m == 1 { "1 minute" } else { "${m} minutes" }
+            pill(mut v, "m${m}", "${m} min", "Chart range ${name}", 64.0, m == minutes, pick(m), dark)
+        }
+    }
+}
+
+/// A small choice button, 32 points high. The selected one is filled with the main colour.
+priv fn pill<Msg>(mut v: ui.View<Msg>, key: str, label: str, spoken: str, width: f32, selected: bool, move msg: Msg, dark: bool) {
+    let p = palette(dark)
+    let hover = if selected { Option<ui.Color>.None } else { Option<ui.Color>.Some(p.text.with_alpha(0.08)) }
+    let font = ui.Font.aligned(12.0, if selected { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, .Center)
+    let action = v.style(focus_style(p, if selected { p.on_accent } else { p.text }, font, ui.Insets.xy(4.0, 7.0), hover))
+    v.stack(key, ui.Box { w: .Fixed(width), h: .Fixed(32.0) }) { mut v =>
+        if selected {
+            v.col("back", ui.Box { h: .Fill, pad: ui.Insets.all(RING_INSET) }) { mut v =>
+                v.decorative()
+                let fill = v.style(ui.Style { bg: .Some(p.accent), radius: 6.0 })
+                v.col("fill", ui.Box { h: .Fill, style: fill }) { mut _v => }
+            }
+        }
+        v.button_box(ACTION, label, .Fill, .Fill, action, move msg)
+        v.describe_radio(selected)
+        v.describe_label(spoken)
+    }
+}

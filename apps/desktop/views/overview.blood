@@ -1,27 +1,244 @@
-/// Overview page stub: one card per metric with a value and a spark, and a card
-/// opens its page. F08 (docs/plan/features/F08-metric-views.md) owns this view;
-/// F00 ships only the shape the shell connects to.
+/// Overview page: one card per metric with its value and a small chart. A card opens its page.
+/// It also holds the few helpers that the other metric pages share.
 namespace rv.desktop.views.overview
 
 @derive(Copy, Eq, Show)
-pub enum Msg { Poke }
+pub enum Msg {
+    Range(u64)
+    Open(rv.desktop.Page)
+}
 
 @derive(Copy)
-pub struct State { pub pokes: u64 = 0 }
+pub struct State {}
 
-pub fn draw(s: State, app: rv.desktop.Shared, _store: rv.sampler.Store, mut v: ui.View<Msg>) {
-    let t = rv.widgets.palette(rv.desktop.Shared.dark(app))
-    let title = v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_SEMIBOLD) })
-    let muted = v.style(ui.Style { color: .Some(t.muted) })
-    v.col("overview", ui.Box { gap: 8.0 }) { mut v =>
-        v.text("title", "Overview", title)
-        v.text("stub", "Stub view: F08 draws one card per metric with a value and a spark.", muted)
-        v.text("pokes", "routed messages: ${s.pokes}", ui.StyleId.none())
+const GAP: f32 = 12.0
+const MIN_CARD_W: f32 = 176.0
+
+/// Room for a page inside the shell: the window without the sidebar and the page padding.
+pub fn content<Msg>(mut v: ui.View<Msg>) -> ui.Size {
+    ui.Size { w: std.f32.floor(std.num.max<f32>(v.width() - 240.0, 200.0)), h: std.num.max<f32>(v.height() - 40.0, 200.0) }
+}
+
+/// The part of a history inside the chosen range, every gap included. The charts reduce it.
+pub fn points(h: rv.sampler.History, app: rv.desktop.Shared) -> Vec<Option<f32>> {
+    let all = rv.sampler.History.downsample(h, rv.sampler.History.len(h))
+    rv.widgets.tail(all, rv.widgets.range_points(app.chart_minutes, app.settings.fast_ms))
+}
+
+/// The newest sample as text, or why there is none.
+pub fn latest(h: rv.sampler.History, unit: rv.widgets.Unit) -> str {
+    if rv.sampler.History.len(h) == 0 { return "no data yet" }
+    match rv.sampler.History.last(h) {
+        .Some(x) => rv.widgets.format_value(x, unit)
+        .None => "no data"
     }
 }
 
-pub fn on(mut s: State, mut _app: rv.desktop.Shared, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+/// A card for a metric that has no value now. The stale one keeps the past it has.
+fn state_card(title: str, store: rv.sampler.Store, metric: rv.core.Metric) -> rv.widgets.MetricCard {
+    match rv.sampler.Store.phase(store, metric) {
+        .Loading | .Ready => rv.widgets.MetricCard { title: title.clone(), value: "Loading" }
+        .Stale => rv.widgets.MetricCard { title: title.clone(), value: "Stale", secondary: "No recent reading" }
+        .Unavailable => rv.widgets.MetricCard { title: title.clone(), value: "Not available", secondary: reason(store, metric) }
+    }
+}
+
+fn reason(store: rv.sampler.Store, metric: rv.core.Metric) -> str {
+    match rv.sampler.Store.last_error(store, metric) {
+        .Some(e) => rv.widgets.reason_label(e)
+        .None => ""
+    }
+}
+
+fn cpu_card(app: rv.desktop.Shared, store: rv.sampler.Store) -> rv.widgets.MetricCard {
+    let h = rv.sampler.Store.cpu_history(store)
+    let card = state_card("CPU", store, .Cpu)
+    if rv.sampler.Store.phase(store, .Cpu) is .Ready {
+        let n = rv.sampler.Store.core_count(store)
+        card.value = latest(h, .Percent)
+        card.secondary = if n == 1 { "1 logical core" } else { "${n} logical cores" }
+    }
+    card.points = points(h, app)
+    card.unit = .Percent
+    card.scale = .Fixed { lo: 0.0, hi: 1.0 }
+    card
+}
+
+fn memory_card(app: rv.desktop.Shared, store: rv.sampler.Store) -> rv.widgets.MetricCard {
+    let h = rv.sampler.Store.memory_history(store)
+    let card = state_card("Memory", store, .Memory)
+    if rv.sampler.Store.memory(store) is .Ready { value } {
+        card.value = latest(h, .Percent)
+        card.secondary = match rv.desktop.views.memory.used_bytes(value) {
+            .Some(b) => "${rv.widgets.format_bytes(b)} of ${rv.widgets.format_bytes(value.total)}"
+            .None => "not a reading"
+        }
+    }
+    card.points = points(h, app)
+    card.unit = .Percent
+    card.scale = .Fixed { lo: 0.0, hi: 1.0 }
+    card
+}
+
+/// Physical disks are separate devices, so their rates can be added.
+fn disk_card(app: rv.desktop.Shared, store: rv.sampler.Store) -> rv.widgets.MetricCard {
+    let card = state_card("Disk activity", store, .Disk)
+    if rv.sampler.Store.disk(store) is .Ready { value } {
+        let total: Vec<Option<f32>> = []
+        for d in value.devices {
+            if rv.sampler.Store.disk_read_history(store, d.name) is .Some(h) { total = rv.widgets.sum_series(total, points(h, app)) }
+            if rv.sampler.Store.disk_write_history(store, d.name) is .Some(h) { total = rv.widgets.sum_series(total, points(h, app)) }
+        }
+        let n = value.devices.len()
+        card.value = if total.len() == 0 { "no data yet" } else if total[total.len() - 1] is .Some(x) { rv.widgets.format_value(x, .BytesPerSecond) } else { "no data" }
+        card.secondary = if n == 1 { "read and write" } else { "read and write, ${n} disks" }
+        card.points = move total
+        card.unit = .BytesPerSecond
+    }
+    card
+}
+
+fn volume_card(store: rv.sampler.Store) -> rv.widgets.MetricCard {
+    let card = state_card("Fullest volume", store, .Volumes)
+    if rv.sampler.Store.volumes(store) is .Ready { value } {
+        card.value = "no reading"
+        let top: f32 = -1.0
+        for vol in value.volumes {
+            let r = rv.desktop.views.disk.volume_ratio(vol)
+            if std.f32.is_finite(r) && r > top {
+                top = r
+                card.value = "${rv.widgets.format_percent(r)} used"
+                card.secondary = "${vol.mount}, ${rv.widgets.format_bytes(vol.available)} free"
+            }
+        }
+    }
+    card
+}
+
+fn network_card(app: rv.desktop.Shared, store: rv.sampler.Store, windows: bool) -> rv.widgets.MetricCard {
+    let card = state_card("Network receive", store, .Net)
+    if rv.sampler.Store.net(store) is .Ready { value } {
+        let bits = app.settings.network_bits
+        let .Some(i) = rv.desktop.views.network.automatic(value.interfaces) else {
+            card.value = "none found"
+            return card
+        }
+        let n = value.interfaces[i]
+        if !rv.desktop.views.network.counted(n, windows) {
+            card.value = "not counted"
+            card.secondary = n.name.clone()
+            return card
+        }
+        let rx = rv.sampler.Store.net_rx_history(store, n.name)
+        card.value = rv.desktop.views.network.rate(rx, bits)
+        card.secondary = "send ${rv.desktop.views.network.rate(rv.sampler.Store.net_tx_history(store, n.name), bits)}, ${n.name}"
+        if rx is .Some(h) { card.points = rv.desktop.views.network.in_unit(points(h, app), bits) }
+        card.unit = if bits { .BitsPerSecond } else { .BytesPerSecond }
+    }
+    card
+}
+
+/// The first GPU, or `None` while there is nothing to show.
+fn gpu_card(app: rv.desktop.Shared, store: rv.sampler.Store) -> Option<rv.widgets.MetricCard> {
+    if rv.sampler.Store.phase(store, .Gpus) is .Stale { return .Some(state_card("GPU", store, .Gpus)) }
+    let .Ready { value } = rv.sampler.Store.gpus(store) else { return .None }
+    if value.gpus.len() == 0 { return .None }
+    let h = rv.sampler.Store.gpu_history(store, value.gpus[0].name)
+    let card = rv.widgets.MetricCard { title: "GPU", value: "no data yet", secondary: value.gpus[0].name.clone(), unit: .Percent, scale: .Fixed { lo: 0.0, hi: 1.0 } }
+    if value.gpus[0].load is .None { card.value = "not reported" }
+    else if h is .Some(series) {
+        card.value = latest(series, .Percent)
+        card.points = medium_points(series, app)
+    }
+    .Some(card)
+}
+
+/// GPUs are read every two seconds or slower, not at the fast interval.
+fn medium_points(h: rv.sampler.History, app: rv.desktop.Shared) -> Vec<Option<f32>> {
+    let all = rv.sampler.History.downsample(h, rv.sampler.History.len(h))
+    rv.widgets.tail(all, rv.widgets.range_points(app.chart_minutes, rv.sampler.Config {}.medium_ms))
+}
+
+fn process_card(store: rv.sampler.Store) -> Option<rv.widgets.MetricCard> {
+    if rv.sampler.Store.phase(store, .Processes) is .Stale { return .Some(state_card("Processes", store, .Processes)) }
+    let .Ready { value } = rv.sampler.Store.processes(store) else { return .None }
+    .Some(rv.widgets.MetricCard { title: "Processes", value: "${value.processes.len()}", secondary: "running now" })
+}
+
+/// The battery, or the hottest temperature when there is none.
+fn sensor_card(store: rv.sampler.Store) -> Option<rv.widgets.MetricCard> {
+    if rv.sampler.Store.phase(store, .Sensors) is .Stale { return .Some(state_card("Sensors", store, .Sensors)) }
+    let .Ready { value } = rv.sampler.Store.sensors(store) else { return .None }
+    if value.battery is .Some(b) {
+        let power = match b.charging { .Some(true) => "charging", .Some(false) => "on battery", .None => "power source unknown" }
+        return .Some(rv.widgets.MetricCard { title: "Battery", value: rv.widgets.format_percent(b.ratio), secondary: power })
+    }
+    let hot: Option<f32> = .None
+    let label = ""
+    for t in value.temperatures {
+        if std.f32.is_finite(t.celsius) && (hot is .None || t.celsius > (hot ?? 0.0)) { hot = .Some(t.celsius); label = t.label.clone() }
+    }
+    let .Some(c) = hot else { return .None }
+    .Some(rv.widgets.MetricCard { title: "Temperature", value: "${rv.widgets.format_sample(c)} °C", secondary: label })
+}
+
+/// Why an optional metric has no card. Nothing disappears without a word.
+fn absent(name: str, store: rv.sampler.Store, metric: rv.core.Metric) -> str {
+    match rv.sampler.Store.phase(store, metric) {
+        .Loading => "${name} (loading)"
+        .Unavailable => "${name} (${reason(store, metric)})"
+        .Ready | .Stale => "${name} (none found)"
+    }
+}
+
+pub fn draw(s: State, app: rv.desktop.Shared, store: rv.sampler.Store, mut v: ui.View<Msg>) {
+    draw_on(s, app, store, std.os.target() is .Windows, mut v)
+}
+
+/// `draw` with the system as a parameter, so that tests cover every system on any of them.
+pub fn draw_on(_s: State, app: rv.desktop.Shared, store: rv.sampler.Store, windows: bool, mut v: ui.View<Msg>) {
+    let dark = rv.desktop.Shared.dark(app)
+    let size = content(mut v)
+    let recorded = rv.sampler.History.len(rv.sampler.Store.cpu_history(store))
+    let cards: Vec<rv.widgets.MetricCard> = []
+    let pages: Vec<rv.desktop.Page> = []
+    let missing: Vec<str> = []
+    cards.push(cpu_card(app, store)); pages.push(.Cpu)
+    cards.push(memory_card(app, store)); pages.push(.Memory)
+    cards.push(disk_card(app, store)); pages.push(.Disk)
+    cards.push(volume_card(store)); pages.push(.Disk)
+    cards.push(network_card(app, store, windows)); pages.push(.Network)
+    if gpu_card(app, store) is .Some(c) { cards.push(c.clone()); pages.push(.Gpu) } else { missing.push(absent("GPU", store, .Gpus)) }
+    if process_card(store) is .Some(c) { cards.push(c.clone()); pages.push(.Processes) } else { missing.push(absent("processes", store, .Processes)) }
+    if sensor_card(store) is .Some(c) { cards.push(c.clone()); pages.push(.Sensors) } else { missing.push(absent("sensors", store, .Sensors)) }
+    let span = rv.widgets.range_points(app.chart_minutes, app.settings.fast_ms)
+    let cols = std.num.max<u64>(((size.w + GAP) / (MIN_CARD_W + GAP)).to_u64(), 1)
+    cols = std.num.min<u64>(cols, 4)
+    let width = std.f32.floor((size.w - GAP * (cols - 1).to_f32()) / cols.to_f32())
+    rv.widgets.page(mut v) { mut v =>
+        rv.widgets.page_header(mut v, "Overview", rv.widgets.range_note(recorded, app.chart_minutes, app.settings.fast_ms), app.chart_minutes, dark, |m| Msg.Range(m))
+        v.col("cards", ui.Box { gap: GAP }) { mut v =>
+            for r in 0..(cards.len() + cols - 1) / cols {
+                v.row("row${r}", ui.Box { gap: GAP }) { mut v =>
+                    for i in r * cols..std.num.min<u64>((r + 1) * cols, cards.len()) {
+                        let card = cards[i].clone()
+                        card.span = if pages[i] is .Gpu { rv.widgets.range_points(app.chart_minutes, rv.sampler.Config {}.medium_ms) } else { span }
+                        rv.widgets.metric_card(mut v, "card${i}", card, width, .Open(pages[i]), dark)
+                    }
+                }
+            }
+        }
+        if missing.len() > 0 { rv.widgets.note(mut v, "missing", "Not shown: ${std.text.join(missing, ", ")}", dark) }
+    }
+}
+
+pub fn on(mut _s: State, mut app: rv.desktop.Shared, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     match move msg {
-        .Poke => s.pokes += 1,
+        .Range(m) => app.chart_minutes = m
+        // The card disappears with its page, so focus goes where a sidebar click would put it.
+        .Open(page) => {
+            app.page = page
+            cmds.focus(rv.desktop.nav_id(rv.desktop.page_index(page)))
+        }
     }
 }

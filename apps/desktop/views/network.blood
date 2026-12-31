@@ -1,27 +1,177 @@
-/// Network page stub: interface picker, receive and send chart.
-/// F08 (docs/plan/features/F08-metric-views.md) owns this view;
-/// F00 ships only the shape the shell connects to.
+/// Network page: a chart of what one interface receives and sends, and the list to pick it from.
+/// Interfaces are never added together: a VPN and the adapter below it carry the same bytes.
 namespace rv.desktop.views.network
 
 @derive(Copy, Eq, Show)
-pub enum Msg { Poke }
+pub enum Msg {
+    Range(u64)
+    /// The `ui.Id` bits of an interface's name. Messages are plain data, so they cannot hold the name.
+    Pick(u64)
+    /// Back to the busiest interface.
+    Auto
+    ListPage(u64)
+}
 
 @derive(Copy)
-pub struct State { pub pokes: u64 = 0 }
+pub struct State {
+    /// The interface the user chose. It is kept while that interface is away, so an adapter
+    /// that comes back is selected again.
+    pub picked: Option<u64> = .None
+    /// The page of the interface list, once the user has turned one.
+    pub list_page: Option<u64> = .None
+}
 
-pub fn draw(s: State, app: rv.desktop.Shared, _store: rv.sampler.Store, mut v: ui.View<Msg>) {
-    let t = rv.widgets.palette(rv.desktop.Shared.dark(app))
-    let title = v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_SEMIBOLD) })
-    let muted = v.style(ui.Style { color: .Some(t.muted) })
-    v.col("network", ui.Box { gap: 8.0 }) { mut v =>
-        v.text("title", "Network", title)
-        v.text("stub", "Stub view: F08 draws an interface picker and receive/send charts.", muted)
-        v.text("pokes", "routed messages: ${s.pokes}", ui.StyleId.none())
+/// The default interface: among those that are not loopback and not down, the one that has
+/// moved the most bytes since the system started counting. Totals only grow, so a burst on
+/// another interface does not make the choice jump from one sample to the next.
+pub fn automatic(interfaces: [rv.core.NetCounters]) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..interfaces.len() {
+        let .Some(b) = best else { best = .Some(i); continue }
+        let (mine, top) = (rank(interfaces[i]), rank(interfaces[b]))
+        if mine < top || (mine == top && moved(interfaces[i]) > moved(interfaces[b])) { best = .Some(i) }
+    }
+    best
+}
+
+fn rank(n: rv.core.NetCounters) -> u64 {
+    if n.loopback { 2 } else if n.link is .Down { 1 } else { 0 }
+}
+
+fn moved(n: rv.core.NetCounters) -> u64 { n.rx_bytes.saturating_add(n.tx_bytes) }
+
+/// The interface to show, and whether it is the one the user picked.
+pub fn selected(picked: Option<u64>, interfaces: [rv.core.NetCounters]) -> (Option<u64>, bool) {
+    if picked is .Some(want) {
+        for i in 0..interfaces.len() { if ui.key(interfaces[i].name).bits == want { return (.Some(i), true) } }
+    }
+    (automatic(interfaces), false)
+}
+
+/// Windows lists the loopback interface but never counts its traffic. Zero there is not a reading.
+pub fn counted(n: rv.core.NetCounters, windows: bool) -> bool { !(windows && n.loopback) }
+
+/// A byte series in the unit the user chose.
+pub fn in_unit(move data: Vec<Option<f32>>, bits: bool) -> Vec<Option<f32>> {
+    if !bits { return data }
+    for i in 0..data.len() { if data[i] is .Some(x) { data[i] = .Some(x * 8.0) } }
+    data
+}
+
+/// The newest rate as text, or why there is none.
+pub fn rate(history: Option<rv.sampler.History>, bits: bool) -> str {
+    let .Some(h) = history else { return "no data yet" }
+    if rv.sampler.History.len(h) == 0 { return "no data yet" }
+    let .Some(x) = rv.sampler.History.last(h) else { return "no data" }
+    if bits { rv.widgets.format_value(x * 8.0, .BitsPerSecond) } else { rv.widgets.format_value(x, .BytesPerSecond) }
+}
+
+fn link_name(n: rv.core.NetCounters) -> str {
+    if n.loopback { return "loopback" }
+    match n.link { .Up => "connected", .Down => "disconnected", .Unknown => "link unknown" }
+}
+
+/// The list order: connected, then unknown, disconnected and loopback, each as reported.
+fn order(interfaces: [rv.core.NetCounters]) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(interfaces.len())
+    for group in 0..4u64 {
+        for i in 0..interfaces.len() {
+            let n = interfaces[i]
+            let of: u64 = if n.loopback { 3 } else { match n.link { .Up => 0, .Unknown => 1, .Down => 2 } }
+            if of == group { out.push(i) }
+        }
+    }
+    out
+}
+
+pub fn draw(s: State, app: rv.desktop.Shared, store: rv.sampler.Store, mut v: ui.View<Msg>) {
+    draw_on(s, app, store, std.os.target() is .Windows, mut v)
+}
+
+/// `draw` with the system as a parameter, so that tests cover every system on any of them.
+pub fn draw_on(s: State, app: rv.desktop.Shared, store: rv.sampler.Store, windows: bool, mut v: ui.View<Msg>) {
+    let dark = rv.desktop.Shared.dark(app)
+    let size = rv.desktop.views.overview.content(mut v)
+    let reading = rv.sampler.Store.net(store)
+    let at: Option<u64> = .None
+    let mine = false
+    let rx: Option<rv.sampler.History> = .None
+    let tx: Option<rv.sampler.History> = .None
+    if reading is .Ready { value } {
+        let (found, is_mine) = selected(s.picked, value.interfaces)
+        at = found
+        mine = is_mine
+        if at is .Some(i) && counted(value.interfaces[i], windows) {
+            rx = rv.sampler.Store.net_rx_history(store, value.interfaces[i].name)
+            tx = rv.sampler.Store.net_tx_history(store, value.interfaces[i].name)
+        }
+    }
+    let recorded = if rx is .Some(h) { rv.sampler.History.len(h) } else { 0 }
+    rv.widgets.page(mut v) { mut v =>
+        rv.widgets.page_header(mut v, "Network", rv.widgets.range_note(recorded, app.chart_minutes, app.settings.fast_ms), app.chart_minutes, dark, |m| Msg.Range(m))
+        match reading {
+            .Loading => rv.widgets.metric_state(mut v, "state", .Loading, dark)
+            .Unavailable { reason } => rv.widgets.metric_state(mut v, "state", .Unavailable { reason }, dark)
+            .Stale { .. } => rv.widgets.metric_state(mut v, "state", .Stale, dark)
+            .Ready { value } => match at {
+                .None => rv.widgets.note(mut v, "none", "No network interfaces found", dark)
+                .Some(i) => {
+                    let n = value.interfaces[i]
+                    rv.widgets.section(mut v, "interface", "${n.name} · ${link_name(n)}", dark)
+                    if s.picked is .Some(_) && !mine {
+                        rv.widgets.note(mut v, "gone", "The interface you picked is not listed now. Showing the busiest one.", dark)
+                    }
+                    if counted(n, windows) { draw_chart(app, n.name, rx, tx, size, mut v) }
+                    else { rv.widgets.note(mut v, "uncounted", "Not counted: Windows does not measure loopback traffic.", dark) }
+                    draw_list(s, app, store, value.interfaces, i, mine, windows, size, mut v)
+                }
+            }
+        }
     }
 }
 
-pub fn on(mut s: State, mut _app: rv.desktop.Shared, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+fn draw_chart(app: rv.desktop.Shared, name: str, rx: Option<rv.sampler.History>, tx: Option<rv.sampler.History>, size: ui.Size, mut v: ui.View<Msg>) {
+    let bits = app.settings.network_bits
+    let received: Vec<Option<f32>> = if rx is .Some(h) { rv.desktop.views.overview.points(h, app) } else { [] }
+    let sent: Vec<Option<f32>> = if tx is .Some(h) { rv.desktop.views.overview.points(h, app) } else { [] }
+    let _ = rv.widgets.chart(mut v, "traffic", in_unit(move received, bits), in_unit(move sent, bits), rv.widgets.ChartSpec {
+        title: "Traffic of ${name}", unit: if bits { .BitsPerSecond } else { .BytesPerSecond }
+        first: "Receive", second: "Send"
+        span: rv.widgets.range_points(app.chart_minutes, app.settings.fast_ms)
+        span_s: app.chart_minutes * 60, dark: rv.desktop.Shared.dark(app), outer: size.w
+        height: std.num.clamp<f32>(size.h - 380.0, 130.0, 280.0)
+    })
+}
+
+priv fn draw_list(s: State, app: rv.desktop.Shared, store: rv.sampler.Store, interfaces: [rv.core.NetCounters], at: u64, mine: bool, windows: bool, size: ui.Size, mut v: ui.View<Msg>) {
+    let dark = rv.desktop.Shared.dark(app)
+    let bits = app.settings.network_bits
+    let per = rv.widgets.rows_per_page(interfaces.len(), (std.num.max<f32>(size.h - 520.0, 0.0) / 60.0).to_u64() + 4)
+    let pages = rv.widgets.page_count(interfaces.len(), per)
+    let sorted = order(interfaces)
+    let page = rv.widgets.list_page(s.list_page, sorted.find_index(|i| i == at) ?? 0, per, pages)
+    v.col("list", ui.Box { gap: 0.0 }) { mut v =>
+        rv.widgets.choice_row(mut v, "auto", "Automatic: the busiest interface", [], size.w, !mine, .Auto, dark)
+        for k in page * per..std.num.min<u64>((page + 1) * per, sorted.len()) {
+            let n = interfaces[sorted[k]]
+            let details = if counted(n, windows) {
+                [
+                    link_name(n),
+                    "in ${rate(rv.sampler.Store.net_rx_history(store, n.name), bits)}",
+                    "out ${rate(rv.sampler.Store.net_tx_history(store, n.name), bits)}",
+                ]
+            } else { [link_name(n), "not counted", ""] }
+            rv.widgets.choice_row(mut v, "if${k}", n.name, details, size.w, mine && sorted[k] == at, .Pick(ui.key(n.name).bits), dark)
+        }
+        rv.widgets.pager(mut v, "pages", "interfaces", page, pages, dark, |p| Msg.ListPage(p))
+    }
+}
+
+pub fn on(mut s: State, mut app: rv.desktop.Shared, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
     match move msg {
-        .Poke => s.pokes += 1,
+        .Range(m) => app.chart_minutes = m
+        .Pick(id) => s.picked = .Some(id)
+        .Auto => s.picked = .None
+        .ListPage(p) => s.list_page = .Some(p)
     }
 }

@@ -1,27 +1,87 @@
-/// Memory page stub: used-over-time chart, used/available/cached, and swap.
-/// F08 (docs/plan/features/F08-metric-views.md) owns this view;
-/// F00 ships only the shape the shell connects to.
+/// Memory page: used over time, the current amounts, and swap when the machine has it.
+/// "Cached" is what each system calls its cache and part of it is also available, so the
+/// amounts stand side by side and are never added or stacked.
 namespace rv.desktop.views.memory
 
 @derive(Copy, Eq, Show)
-pub enum Msg { Poke }
+pub enum Msg { Range(u64) }
 
 @derive(Copy)
-pub struct State { pub pokes: u64 = 0 }
+pub struct State {}
 
-pub fn draw(s: State, app: rv.desktop.Shared, _store: rv.sampler.Store, mut v: ui.View<Msg>) {
-    let t = rv.widgets.palette(rv.desktop.Shared.dark(app))
-    let title = v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_SEMIBOLD) })
-    let muted = v.style(ui.Style { color: .Some(t.muted) })
-    v.col("memory", ui.Box { gap: 8.0 }) { mut v =>
-        v.text("title", "Memory", title)
-        v.text("stub", "Stub view: F08 draws a used-over-time chart and the split.", muted)
-        v.text("pokes", "routed messages: ${s.pokes}", ui.StyleId.none())
+/// Used bytes, or `None` when the two numbers contradict each other.
+pub fn used_bytes(m: rv.core.MemoryReading) -> Option<u64> {
+    if m.total == 0 || m.available > m.total { return .None }
+    .Some(m.total - m.available)
+}
+
+pub fn draw(_s: State, app: rv.desktop.Shared, store: rv.sampler.Store, mut v: ui.View<Msg>) {
+    let dark = rv.desktop.Shared.dark(app)
+    let size = rv.desktop.views.overview.content(mut v)
+    let history = rv.sampler.Store.memory_history(store)
+    let recorded = rv.sampler.History.len(history)
+    let data = rv.desktop.views.overview.points(history, app)
+    let live = rv.sampler.Store.phase(store, .Memory) is .Ready
+    rv.widgets.page(mut v) { mut v =>
+        rv.widgets.page_header(mut v, "Memory", rv.widgets.range_note(recorded, app.chart_minutes, app.settings.fast_ms), app.chart_minutes, dark, |m| Msg.Range(m))
+        if live || recorded > 0 {
+            let _ = rv.widgets.chart(mut v, "used", data, [], rv.widgets.ChartSpec {
+                title: "Memory in use", unit: .Percent, scale: .Fixed { lo: 0.0, hi: 1.0 }
+                span: rv.widgets.range_points(app.chart_minutes, app.settings.fast_ms)
+                span_s: app.chart_minutes * 60, live, dark, outer: size.w
+                height: std.num.clamp<f32>(size.h - 350.0, 150.0, 320.0)
+            })
+        }
+        match rv.sampler.Store.memory(store) {
+            .Loading => rv.widgets.metric_state(mut v, "state", .Loading, dark)
+            .Unavailable { reason } => rv.widgets.metric_state(mut v, "state", .Unavailable { reason }, dark)
+            .Stale { .. } => rv.widgets.metric_state(mut v, "state", .Stale, dark)
+            .Ready { value } => draw_amounts(value, size.w, dark, mut v)
+        }
     }
 }
 
-pub fn on(mut s: State, mut _app: rv.desktop.Shared, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+fn draw_amounts(m: rv.core.MemoryReading, width: f32, dark: bool, mut v: ui.View<Msg>) {
+    let used = match used_bytes(m) {
+        .Some(b) => rv.widgets.format_bytes(b)
+        .None => "not a reading"
+    }
+    let cached = match m.cached {
+        .Some(b) => rv.widgets.format_bytes(b)
+        .None => "Not available"
+    }
+    let cell = std.f32.floor((width - 20.0) / 3.0)
+    v.row("amounts", ui.Box { gap: 10.0 }) { mut v =>
+        v.col("used_cell", ui.Box { w: .Fixed(cell) }) { mut v =>
+            rv.widgets.stat(mut v, "used", rv.widgets.StatCard { title: "In use", value: used, secondary: "of ${rv.widgets.format_bytes(m.total)}" }, dark)
+        }
+        v.col("available_cell", ui.Box { w: .Fixed(cell) }) { mut v =>
+            rv.widgets.stat(mut v, "available", rv.widgets.StatCard { title: "Available", value: rv.widgets.format_bytes(m.available), secondary: "for new programs" }, dark)
+        }
+        v.col("cached_cell", ui.Box { w: .Fixed(cell) }) { mut v =>
+            rv.widgets.stat(mut v, "cached", rv.widgets.StatCard { title: "Cached", value: cached, secondary: if m.cached is .Some(_) { "partly available too" } else { "not reported" } }, dark)
+        }
+    }
+    rv.widgets.note(mut v, "overlap", "Cached memory overlaps with available memory. Each system counts it differently.", dark)
+    match m.swap_total {
+        .None => rv.widgets.note(mut v, "swap_none", "Swap: not reported by this system", dark)
+        .Some(0) => ()
+        .Some(total) => {
+            rv.widgets.section(mut v, "swap_title", "Swap", dark)
+            match m.swap_used {
+                .Some(b) => {
+                    let ratio = if b <= total { b.to_f32() / total.to_f32() } else { std.f32.NAN }
+                    rv.widgets.usage_bar(mut v, "swap", ratio, 0.70, 0.90, dark)
+                    rv.widgets.note(mut v, "swap_bytes", "${rv.widgets.format_bytes(b)} of ${rv.widgets.format_bytes(total)}", dark)
+                }
+                .None => rv.widgets.note(mut v, "swap_bytes", "${rv.widgets.format_bytes(total)} in total. Use: not reported by this system", dark)
+            }
+        }
+    }
+}
+
+pub fn on(mut _s: State, mut app: rv.desktop.Shared, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
     match move msg {
-        .Poke => s.pokes += 1,
+        .Range(m) => app.chart_minutes = m
     }
 }

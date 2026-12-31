@@ -243,3 +243,73 @@ test "colours are readable in both themes" {
     }
     assert near(contrast(ui.Color.from_rgb(0xffffffu32, 1.0), ui.Color.from_rgb(0x000000u32, 1.0)), 21.0)
 }
+
+test "units are written and rounded in their own system" {
+    assert format_bits_per_second(999.0) == "999.0 bit/s"
+    assert format_bits_per_second(999.96) == "1.0 kbit/s"
+    assert format_bits_per_second(250_000_000.0) == "250.0 Mbit/s"
+    assert format_bits_per_second(-1.0) == "—"
+    assert format_value(0.25, .Percent) == "25%"
+    assert format_value(1536.0, .BytesPerSecond) == "1.5 KiB/s"
+    assert format_value(1536.0, .BitsPerSecond) == "1.5 kbit/s"
+    assert format_value(std.f32.NAN, .BytesPerSecond) == "—"
+    assert near(nice_bytes(300.0), 500.0)
+    assert near(nice_bytes(600.0), 1024.0)
+    assert near(nice_bytes(3.0 * 1048576.0), 5.0 * 1048576.0)
+    assert format_value(nice_bytes(700.0 * 1024.0), .BytesPerSecond) == "1.0 MiB/s"
+    let auto = ChartScale.Auto { axis: Axis { lo: 0.0, hi: 0.0 } }
+    let quiet = unit_axis([Option<f32>.Some(12.0)], [], .BytesPerSecond, auto)
+    assert near(quiet.lo, 0.0) && near(quiet.hi, 10240.0)
+    let busy = unit_axis([Option<f32>.Some(20_000.0)], [Option<f32>.Some(3_000_000.0)], .BitsPerSecond, auto)
+    assert near(busy.hi, 5_000_000.0)
+}
+
+test "a range is a number of samples and keeps gaps" {
+    assert range_points(1, 1000) == 60
+    assert range_points(10, 500) == 1200
+    assert range_points(1, 5000) == 12
+    assert range_points(1, 0) == 60000
+    let cut = tail([Option<f32>.Some(1.0), Option<f32>.None, Option<f32>.Some(3.0)], 2)
+    assert cut.len() == 2 && cut[0] is .None && cut[1] == .Some(3.0)
+    assert tail([Option<f32>.Some(1.0)], 5).len() == 1
+    assert range_note(0, 1, 1000) == "Nothing recorded yet"
+    assert range_note(23, 5, 1000) == "Recorded: 23 s of 5 m"
+    assert range_note(600, 10, 1000) == "Last 10 m"
+    assert range_note(600, 10, 500) == "Recorded: 5 m of 10 m"
+    let sum = sum_series([Option<f32>.Some(1.0), Option<f32>.None, Option<f32>.Some(2.0)], [Option<f32>.Some(5.0), Option<f32>.Some(6.0)])
+    assert sum.len() == 3
+    assert sum[0] == .Some(1.0) && sum[1] is .None && sum[2] == .Some(8.0)
+    assert rows_per_page(4, 3) == 4 && rows_per_page(5, 3) == 3
+    assert page_count(0, 4) == 1 && page_count(8, 4) == 2 && page_count(9, 4) == 3
+    assert list_page(.None, 9, 4, 3) == 2 && list_page(.Some(9), 0, 4, 3) == 2 && list_page(.Some(0), 9, 4, 3) == 0
+}
+
+@derive(Copy)
+struct ShortChart { span: u64 }
+
+@derive(Copy)
+enum NoMsg { Never }
+
+fn draw_short(s: ShortChart, mut v: ui.View<NoMsg>) {
+    let _ = chart(mut v, "c", some_n(30, 0.5), [], ChartSpec { unit: .Percent, scale: .Fixed { lo: 0.0, hi: 1.0 }, span: s.span, span_s: 60, width: 400.0 })
+}
+
+/// Left end of the filled area, in points of the plot.
+fn line_start(span: u64) -> f32 {
+    let w = ui.Scene.new<NoMsg>(800.0, 400.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(ShortChart { span }, mut sh, ui.OutlineText {}, draw_short)
+    let left: f32 = 400.0
+    for t in w.slab.v.decl.tris {
+        let a = std.simd.f32x2.to_array(t.tri.a)
+        left = std.num.min<f32>(left, a[0])
+    }
+    left
+}
+
+test "a short history fills only its part of the range" {
+    // 30 of 60 samples: from the middle, not stretched over the whole width.
+    let start = line_start(60)
+    assert start > 195.0 && start < 210.0
+    assert line_start(0) < 5.0
+}

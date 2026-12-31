@@ -51,10 +51,56 @@ priv fn plot_y(v: f32, axis: Axis, h: f32) -> f32 {
 }
 
 /// The newest sample as text. A missing newest sample is "no data", not the last known value.
-priv fn sample_label(prefix: str, data: [Option<f32>]) -> str {
+/// `live` is false when the metric stopped: then the value is announced as an old one.
+priv fn sample_label(prefix: str, data: [Option<f32>], unit: Unit, live: bool) -> str {
     let n = data.len()
-    if n > 0 && data[n - 1] is .Some(v) && std.f32.is_finite(v) { return "${prefix} ${format_sample(v)}" }
-    if prefix == "now" { "no data" } else { "${prefix} no data" }
+    if n > 0 && data[n - 1] is .Some(v) && std.f32.is_finite(v) {
+        let value = format_value(v, unit)
+        if live { return "${prefix} ${value}" }
+        return if prefix == "now" { "last ${value}" } else { "${prefix}, last ${value}" }
+    }
+    let none = if n == 0 { "no data yet" } else { "no data" }
+    if prefix == "now" { none } else { "${prefix} ${none}" }
+}
+
+/// How a chart is drawn. The defaults are a plain automatic chart with one series.
+pub struct ChartSpec {
+    /// What the chart shows, for screen readers.
+    pub title: str = "Chart"
+    pub unit: Unit = .Plain
+    pub scale: ChartScale = .Auto { axis: Axis { lo: 0.0, hi: 0.0 } }
+    /// Samples the whole width stands for, see `range_points`. A shorter history is not
+    /// stretched: it fills only the newest part. Zero means the width of the history.
+    pub span: u64 = 0
+    /// The time the whole width stands for, written under the plot. Zero writes nothing.
+    pub span_s: u64 = 0
+    /// Names of the two series in the readout.
+    pub first: str = "now"
+    pub second: str = "second"
+    /// False when the metric is stale or unavailable and the chart shows only the past.
+    pub live: bool = true
+    pub dark: bool = true
+    /// Size of the plot itself; limits, readout and time labels take extra room.
+    pub width: f32 = LINE_W
+    pub height: f32 = LINE_H
+    /// When positive, the width of the whole chart with its limits. It replaces `width`.
+    pub outer: f32 = 0.0
+}
+
+/// Height `chart` needs above and below its plot, for the readout and the time labels.
+pub const CHART_EXTRA: f32 = 44.0
+
+/// Points a plot this wide can show. More would only be drawn on top of each other.
+priv fn points_for(w: f32, most: u64) -> u64 { std.num.clamp<u64>((w * 0.5).to_u64(), 24, most) }
+
+/// Lowest and highest sample as a sentence for screen readers.
+priv fn spoken_chart(spec: ChartSpec, data: [Option<f32>], second: [Option<f32>]) -> str {
+    let out = "${spec.title}. ${sample_label(spec.first, data, spec.unit, spec.live)}"
+    if second.len() > 0 { out.push(", "); out.push(sample_label(spec.second, second, spec.unit, spec.live)) }
+    if series_bounds(data, second) is .Some(b) {
+        out.push(". Lowest ${format_value(b.lo, spec.unit)}, highest ${format_value(b.hi, spec.unit)}")
+    }
+    out
 }
 
 /// Turns points into pieces. Each point gives at most one piece: the line that ends at it,
@@ -210,32 +256,59 @@ pub fn line_chart<Msg>(mut v: ui.View<Msg>, key: str, data: [Option<f32>], width
 /// Returns the axis that was drawn. Store it and pass it back as `ChartScale.Auto { axis }`
 /// on the next frame: the scale grows at once and shrinks one round step at a time.
 pub fn line_chart_with<Msg>(mut v: ui.View<Msg>, key: str, data: [Option<f32>], second: [Option<f32>], scale: ChartScale, dark: bool, width: f32 = LINE_W, height: f32 = LINE_H) -> Axis {
-    let w = plot_dim(width, LINE_W)
-    let h = plot_dim(height, LINE_H)
-    let axis = next_axis(data, second, scale)
-    let total = if data.len() > second.len() { data.len() } else { second.len() }
+    chart(mut v, key, data, second, ChartSpec { scale, dark, width, height })
+}
+
+/// The plot alone: lines and fill, no text. `span` is the number of samples the
+/// whole width stands for. Callers must write the value as text beside it.
+pub fn plot<Msg>(mut v: ui.View<Msg>, key: str, data: [Option<f32>], second: [Option<f32>], axis: Axis, span: u64, width: f32, height: f32, dark: bool, grid: bool = false) {
+    let w = plot_dim(width, SPARK_W)
+    let h = plot_dim(height, SPARK_H)
+    let total = std.num.max<u64>(std.num.max<u64>(data.len(), second.len()), span)
     let shift = total - data.len()
     let shift2 = total - second.len()
-    let primary = reduce_series(data, CHART_POINTS)
-    let secondary = reduce_series(second, SECOND_POINTS)
+    let primary = reduce_series(data, points_for(w, CHART_POINTS))
+    let secondary = reduce_series(second, points_for(w, SECOND_POINTS))
     let p = palette(dark)
-    let grid = p.subtle.with_alpha(0.40)
+    let tris = area_tris(primary, total, shift, axis, w, h, p.fill)
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+        v.tris(tris)
+        v.canvas("line", ui.Size { w, h }) { mut c, _time =>
+            if grid { paint_grid(mut c, w, h, p.subtle.with_alpha(0.40)) }
+            paint_series(mut c, primary, total, shift, axis, w, h, p.accent, false)
+        }
+        if second.len() > 0 {
+            v.canvas("line2", ui.Size { w, h }) { mut c, _time =>
+                paint_series(mut c, secondary, total, shift2, axis, w, h, p.second, true)
+            }
+        }
+    }
+}
+
+/// The full chart: current values with their unit, limits, plot and time labels.
+/// Returns the axis that was drawn.
+pub fn chart<Msg>(mut v: ui.View<Msg>, key: str, data: [Option<f32>], second: [Option<f32>], spec: ChartSpec) -> Axis {
+    let h = plot_dim(spec.height, LINE_H)
+    let axis = unit_axis(data, second, spec.unit, spec.scale)
+    let p = palette(spec.dark)
     let value_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_TABULAR_MONO), color: .Some(p.text) })
     let axis_font = ui.Font.sized(11.0, ui.FACE_TABULAR_MONO)
     let axis_st = v.style(ui.Style { font: axis_font, color: .Some(p.muted) })
-    let now = sample_label("now", data)
-    let also = sample_label("second", second)
+    let now = sample_label(spec.first, data, spec.unit, spec.live)
+    let also = sample_label(spec.second, second, spec.unit, spec.live)
     let show_second = second.len() > 0
-    let tris = area_tris(primary, total, shift, axis, w, h, p.fill)
-    let lo_label = format_sample(axis.lo)
-    let hi_label = format_sample(axis.hi)
+    let lo_label = format_value(axis.lo, spec.unit)
+    let hi_label = format_value(axis.hi, spec.unit)
+    let spoken = spoken_chart(spec, data, second)
     // Whole points, so the plot starts on one: see `off_centre`.
     let gutter = std.f32.ceil(std.num.max<f32>(v.measure_text(lo_label, axis_font), v.measure_text(hi_label, axis_font)))
+    let w = if spec.outer > 0.0 { plot_dim(std.f32.floor(spec.outer) - gutter - 6.0, SPARK_W) } else { plot_dim(spec.width, LINE_W) }
     v.col(key, ui.Box { gap: 6.0 }) { mut v =>
         v.row("readout", ui.Box { gap: 8.0, align: .Center }) { mut v =>
             if show_second { line_key(mut v, "key", p.accent, false) }
             v.text("now", now, value_st)
             if show_second {
+                v.spacer("between", .Fixed(8.0), .Fixed(1.0))
                 line_key(mut v, "key2", p.second, true)
                 v.text("second", also, value_st)
             }
@@ -245,17 +318,13 @@ pub fn line_chart_with<Msg>(mut v: ui.View<Msg>, key: str, data: [Option<f32>], 
                 v.text("hi", hi_label, axis_st)
                 v.text("lo", lo_label, axis_st)
             }
-            v.stack("plot", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
-                v.tris(tris)
-                v.canvas("line", ui.Size { w, h }) { mut c, _time =>
-                    paint_grid(mut c, w, h, grid)
-                    paint_series(mut c, primary, total, shift, axis, w, h, p.accent, false)
-                }
-                if show_second {
-                    v.canvas("line2", ui.Size { w, h }) { mut c, _time =>
-                        paint_series(mut c, secondary, total, shift2, axis, w, h, p.second, true)
-                    }
-                }
+            plot(mut v, "plot", data, second, axis, spec.span, w, h, spec.dark, true)
+            v.describe_image(spoken)
+        }
+        if spec.span_s > 0 {
+            v.row("time", ui.Box { w: .Fixed(gutter + 6.0 + w), justify: .SpaceBetween, pad: ui.Insets { left: gutter + 6.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.text("from", "${format_duration(spec.span_s)} ago", axis_st)
+                v.text("to", if spec.live { "now" } else { "last reading" }, axis_st)
             }
         }
     }
@@ -269,22 +338,11 @@ pub fn spark<Msg>(mut v: ui.View<Msg>, key: str, data: [Option<f32>], width: f32
 
 /// Spark. `dark` selects the palette. Returns the automatic axis used for this frame.
 pub fn spark_with<Msg>(mut v: ui.View<Msg>, key: str, data: [Option<f32>], dark: bool, width: f32 = SPARK_W, height: f32 = SPARK_H) -> Axis {
-    let w = plot_dim(width, SPARK_W)
-    let h = plot_dim(height, SPARK_H)
     let axis = next_axis(data, [], .Auto { axis: Axis { lo: 0.0, hi: 0.0 } })
-    let total = data.len()
-    let primary = reduce_series(data, CHART_POINTS)
-    let p = palette(dark)
-    let value_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_TABULAR_MONO), color: .Some(p.text) })
-    let now = sample_label("now", data)
-    let tris = area_tris(primary, total, 0, axis, w, h, p.fill)
+    let value_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_TABULAR_MONO), color: .Some(palette(dark).text) })
+    let now = sample_label("now", data, .Plain, true)
     v.row(key, ui.Box { gap: 8.0, align: .Center }) { mut v =>
-        v.stack("plot", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
-            v.tris(tris)
-            v.canvas("line", ui.Size { w, h }) { mut c, _time =>
-                paint_series(mut c, primary, total, 0, axis, w, h, p.accent, false)
-            }
-        }
+        plot(mut v, "plot", data, [], axis, 0, width, height, dark)
         v.text("now", now, value_st)
     }
     axis

@@ -1,27 +1,110 @@
-/// CPU page stub: model, total chart, and one small chart per core.
-/// F08 (docs/plan/features/F08-metric-views.md) owns this view;
-/// F00 ships only the shape the shell connects to.
+/// CPU page: model, total use, and one small chart per logical core. The grid adapts to the
+/// number of cores so that 64 of them fit the smallest window.
 namespace rv.desktop.views.cpu
 
 @derive(Copy, Eq, Show)
-pub enum Msg { Poke }
+pub enum Msg { Range(u64) }
 
 @derive(Copy)
-pub struct State { pub pokes: u64 = 0 }
+pub struct State {}
 
-pub fn draw(s: State, app: rv.desktop.Shared, _store: rv.sampler.Store, mut v: ui.View<Msg>) {
-    let t = rv.widgets.palette(rv.desktop.Shared.dark(app))
-    let title = v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_SEMIBOLD) })
-    let muted = v.style(ui.Style { color: .Some(t.muted) })
-    v.col("cpu", ui.Box { gap: 8.0 }) { mut v =>
-        v.text("title", "CPU", title)
-        v.text("stub", "Stub view: F08 draws the model, a total chart and one chart per core.", muted)
-        v.text("pokes", "routed messages: ${s.pokes}", ui.StyleId.none())
+const GAP: f32 = 6.0
+/// Height of the text above a core's plot.
+const LABEL_H: f32 = 15.0
+const MIN_PLOT_H: f32 = 16.0
+const MAX_PLOT_H: f32 = 84.0
+/// The narrowest cell that still holds a two-digit core number and "100%".
+const MIN_CELL_W: f32 = 46.0
+
+/// Columns, cell width and plot height of the core grid.
+@derive(Copy, Eq, Show)
+pub struct Grid { pub cols: u64, pub cell_w: f32, pub plot_h: f32 }
+
+/// The fewest columns whose rows fit in `h` without cells much wider than they are high.
+/// When nothing fits, the narrowest cells are used and the page scrolls.
+pub fn core_grid(count: u64, w: f32, h: f32) -> Grid {
+    let n = std.num.max<u64>(count, 1)
+    let best = Grid { cols: 1, cell_w: std.f32.floor(w), plot_h: MIN_PLOT_H }
+    for cols in 1..33u64 {
+        let cell_w = std.f32.floor((w - GAP * (cols - 1).to_f32()) / cols.to_f32())
+        if cols > 1 && cell_w < MIN_CELL_W { break }
+        let rows = (n + cols - 1) / cols
+        let room = std.f32.floor((h - GAP * (rows - 1).to_f32()) / rows.to_f32()) - LABEL_H
+        let plot_h = std.num.clamp<f32>(room, MIN_PLOT_H, MAX_PLOT_H)
+        best = Grid { cols, cell_w, plot_h }
+        if room >= MIN_PLOT_H && cell_w <= plot_h * 5.0 { break }
+    }
+    best
+}
+
+pub fn draw(_s: State, app: rv.desktop.Shared, store: rv.sampler.Store, mut v: ui.View<Msg>) {
+    let dark = rv.desktop.Shared.dark(app)
+    let size = rv.desktop.views.overview.content(mut v)
+    let history = rv.sampler.Store.cpu_history(store)
+    let recorded = rv.sampler.History.len(history)
+    let data = rv.desktop.views.overview.points(history, app)
+    let cores = rv.sampler.Store.core_count(store)
+    let live = rv.sampler.Store.phase(store, .Cpu) is .Ready
+    rv.widgets.page(mut v) { mut v =>
+        rv.widgets.page_header(mut v, "CPU", rv.widgets.range_note(recorded, app.chart_minutes, app.settings.fast_ms), app.chart_minutes, dark, |m| Msg.Range(m))
+        match rv.sampler.Store.cpu(store) {
+            .Loading => rv.widgets.metric_state(mut v, "state", .Loading, dark)
+            .Unavailable { reason } => rv.widgets.metric_state(mut v, "state", .Unavailable { reason }, dark)
+            .Stale { .. } => rv.widgets.metric_state(mut v, "state", .Stale, dark)
+            .Ready { value } => {
+                let count = if value.cores.len() == 1 { "1 logical core" } else { "${value.cores.len()} logical cores" }
+                let model = value.model ?? "Processor model not available"
+                rv.widgets.note(mut v, "model", "${model} · ${count}", dark)
+            }
+        }
+        // A stopped metric keeps showing its past, marked as such.
+        if live || recorded > 0 {
+            let _ = rv.widgets.chart(mut v, "total", data, [], rv.widgets.ChartSpec {
+                title: "Total CPU use", unit: .Percent, scale: .Fixed { lo: 0.0, hi: 1.0 }
+                span: rv.widgets.range_points(app.chart_minutes, app.settings.fast_ms)
+                span_s: app.chart_minutes * 60, live, dark, outer: size.w, height: 112.0
+            })
+            draw_cores(app, store, cores, live, ui.Size { w: size.w, h: size.h - 262.0 }, mut v)
+        }
     }
 }
 
-pub fn on(mut s: State, mut _app: rv.desktop.Shared, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+fn draw_cores(app: rv.desktop.Shared, store: rv.sampler.Store, cores: u64, live: bool, room: ui.Size, mut v: ui.View<Msg>) {
+    if cores == 0 { return }
+    let dark = rv.desktop.Shared.dark(app)
+    let p = rv.widgets.palette(dark)
+    let grid = core_grid(cores, room.w, room.h)
+    let wide = grid.cell_w >= 90.0
+    let span = rv.widgets.range_points(app.chart_minutes, app.settings.fast_ms)
+    let name_st = v.style(ui.Style { font: ui.Font.sized(if wide { 11.0 } else { 10.0 }, ui.FACE_REGULAR), color: .Some(p.muted) })
+    let value_st = v.style(ui.Style { font: ui.Font.sized(if wide { 11.0 } else { 10.0 }, ui.FACE_TABULAR_MONO), color: .Some(p.text) })
+    rv.widgets.section(mut v, "cores_title", if live { "Use per core" } else { "Use per core, last reading" }, dark)
+    v.col("cores", ui.Box { gap: GAP }) { mut v =>
+        let rows = (cores + grid.cols - 1) / grid.cols
+        for r in 0..rows {
+            v.row("row${r}", ui.Box { gap: GAP }) { mut v =>
+                for i in r * grid.cols..std.num.min<u64>((r + 1) * grid.cols, cores) {
+                    let .Some(history) = rv.sampler.Store.core_history(store, i) else { continue }
+                    let value = rv.desktop.views.overview.latest(history, .Percent)
+                    let data = rv.desktop.views.overview.points(history, app)
+                    v.col("core${i}", ui.Box { w: .Fixed(grid.cell_w) }) { mut v =>
+                        v.row("text", ui.Box { h: .Fixed(LABEL_H), justify: .SpaceBetween, align: .Center }) { mut v =>
+                            v.text("name", if wide { "Core ${i}" } else { "${i}" }, name_st)
+                            v.describe_label("Core ${i}")
+                            v.text("value", value, value_st)
+                        }
+                        rv.widgets.plot(mut v, "plot", data, [], rv.widgets.Axis { lo: 0.0, hi: 1.0 }, span, grid.cell_w, grid.plot_h, dark, true)
+                        // The name and the value above already say it.
+                        v.decorative()
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn on(mut _s: State, mut app: rv.desktop.Shared, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
     match move msg {
-        .Poke => s.pokes += 1,
+        .Range(m) => app.chart_minutes = m
     }
 }

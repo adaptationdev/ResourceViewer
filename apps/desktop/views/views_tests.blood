@@ -1,0 +1,426 @@
+/// Tests of the five metric pages against made-up stores: every state, core counts, devices
+/// that disappear, units, keyboard use and what a screen reader hears.
+namespace rv.desktop
+
+const SEC: u64 = 1_000_000_000
+
+fn paint(app: State, w: f32, h: f32) -> ui.Scene<Msg> {
+    let scene = ui.Scene.new<Msg>(w, h)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(app, mut sh, ui.OutlineText {}, draw)
+    scene
+}
+
+/// Draws again, so that what is spoken follows the last input.
+fn repaint(mut scene: ui.Scene<Msg>, app: State) {
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(app, mut sh, ui.OutlineText {}, draw)
+}
+
+/// Everything a screen reader finds under the page, one node per line.
+fn heard(scene: ui.Scene<Msg>) -> str {
+    let out = ""
+    for i in 0..scene.slab.shown.id.len() {
+        let said = scene.a11y.speak(scene.slab.shown.id[i])
+        if said.len() > 0 { out.push(said); out.push("\n") }
+    }
+    out
+}
+
+fn show(app: State) -> str { heard(paint(app, 1000.0, 640.0)) }
+
+fn dropped(scene: ui.Scene<Msg>) -> u32 {
+    let n = 0u32
+    for c in scene.slab.v.decl.canvases { n += c.dropped }
+    n
+}
+
+fn page_body(name: str) -> ui.Id { ui.key("root").child("content").child(name).child("page").child("body") }
+
+fn give(mut app: State, move update: rv.core.Update, at_s: u64) {
+    rv.sampler.Store.apply(mut app.store, update, at_s * SEC)
+}
+
+fn feed_cpu(mut app: State, cores: u64, seconds: u64) {
+    for t in 1..seconds + 1 {
+        let ticks: Vec<rv.core.CoreTicks> = []
+        for i in 0..cores { ticks.push(rv.core.CoreTicks { busy: t * 25, total: t * 100 }) }
+        give(mut app, .Cpu(rv.core.CpuReading { taken_ns: t * SEC, cores: ticks, model: .Some("Example 9000") }), t)
+    }
+}
+
+fn disk(name: str, moved: u64) -> rv.core.DiskCounters {
+    rv.core.DiskCounters { name: name.clone(), read_bytes: moved, write_bytes: moved * 2 }
+}
+
+fn nic(name: str, moved: u64, link: rv.core.Link, loopback: bool) -> rv.core.NetCounters {
+    rv.core.NetCounters { name: name.clone(), link, loopback, rx_bytes: moved, tx_bytes: moved / 2 }
+}
+
+fn volume(mount: str, total: u64, available: u64) -> rv.core.Volume {
+    rv.core.Volume { mount: mount.clone(), filesystem: "FakeFS", total, available }
+}
+
+fn on_page(page: Page) -> State {
+    let app = State.new()
+    app.shared.page = page
+    app
+}
+
+/// Two samples of every metric the pages use.
+fn full(page: Page) -> State {
+    let app = on_page(page)
+    feed_cpu(mut app, 8, 2)
+    for t in 1..3u64 {
+        give(mut app, .Memory(rv.core.MemoryReading { total: 16 << 30, available: 12 << 30, cached: .Some(6 << 30), swap_total: .Some(4 << 30), swap_used: .Some(1 << 30) }), t)
+        give(mut app, .Disk(rv.core.DiskReading { taken_ns: t * SEC, devices: [disk("Disk A", t * 1024), disk("Disk B", t * 2048)] }), t)
+        give(mut app, .Volumes(rv.core.VolumeReading { volumes: [volume("/data", 1000 << 20, 250 << 20)] }), t)
+        give(mut app, .Net(rv.core.NetReading { taken_ns: t * SEC, interfaces: [nic("lo-test", 0, .Up, true), nic("lan-test", t * 4096, .Up, false), nic("wifi-test", t * 1024, .Up, false)] }), t)
+    }
+    app
+}
+
+fn fail_all(mut app: State, error: rv.core.CollectError) {
+    let metrics: [rv.core.Metric; 5] = [.Cpu, .Memory, .Disk, .Volumes, .Net]
+    for metric in metrics { give(mut app, .Failed { metric, error }, 3) }
+}
+
+const METRIC_PAGES: [Page; 4] = [.Cpu, .Memory, .Disk, .Network]
+
+test "every page shows loading before the first reading" {
+    for page in METRIC_PAGES {
+        let said = show(on_page(page))
+        assert said.contains("Loading")
+        assert !said.contains("0%")
+        assert !said.contains("0.0 B")
+    }
+    let said = show(on_page(.Overview))
+    assert said.contains("CPU: Loading")
+    assert said.contains("Network receive: Loading")
+    assert said.contains("GPU (loading)")
+}
+
+test "every page says why a metric is unavailable" {
+    for page in METRIC_PAGES {
+        let app = on_page(page)
+        fail_all(mut app, .Denied)
+        let said = show(app)
+        assert said.contains("Not available")
+        assert said.contains("Denied")
+        assert !said.contains("0%")
+        assert !said.contains("0.0 B")
+    }
+    let app = on_page(.Overview)
+    fail_all(mut app, .Denied)
+    give(mut app, .Failed { metric: .Gpus, error: .Unsupported }, 3)
+    let said = show(app)
+    assert said.contains("CPU: Not available, access denied")
+    assert said.contains("Disk activity: Not available, access denied")
+    assert said.contains("GPU (not supported on this system)")
+}
+
+test "every page marks a stale metric and never calls the old value current" {
+    for page in METRIC_PAGES {
+        let app = full(page)
+        assert !show(app).contains("Stale")
+        rv.sampler.Store.tick(mut app.store, 20 * SEC)
+        let said = show(app)
+        assert said.contains("Stale")
+        assert !said.contains("now 25%")
+        if page is .Cpu | .Memory {
+            assert said.contains("last 25%")
+            assert said.contains("last reading")
+        }
+    }
+    let app = full(.Overview)
+    rv.sampler.Store.tick(mut app.store, 20 * SEC)
+    let said = show(app)
+    assert said.contains("CPU: Stale")
+    assert said.contains("Memory: Stale")
+    assert !said.contains("CPU: 25%")
+}
+
+test "every page shows its values" {
+    let cpu = show(full(.Cpu))
+    assert cpu.contains("Example 9000") && cpu.contains("8 logical cores")
+    assert cpu.contains("Total CPU use. now 25%. Lowest 25%, highest 25%, image")
+    assert cpu.contains("Core 7")
+    let memory = show(full(.Memory))
+    assert memory.contains("now 25%")
+    assert memory.contains("4.0 GiB")
+    assert memory.contains("12.0 GiB")
+    assert memory.contains("6.0 GiB")
+    assert memory.contains("1.0 GiB of 4.0 GiB")
+    let disk = show(full(.Disk))
+    assert disk.contains("Read 2.0 KiB/s")
+    assert disk.contains("Write 4.0 KiB/s")
+    assert disk.contains("Disk A, read 1.0 KiB/s, write 2.0 KiB/s")
+    assert disk.contains("/data (FakeFS)")
+    assert disk.contains("75%")
+    assert disk.contains("Busy time: not reported")
+    let net = show(full(.Network))
+    assert net.contains("lan-test") && net.contains("connected")
+    assert net.contains("Receive 4.0 KiB/s")
+    assert net.contains("Send 2.0 KiB/s")
+    let all = show(full(.Overview))
+    assert all.contains("CPU: 25%, 8 logical cores")
+    assert all.contains("Memory: 25%, 4.0 GiB of 16.0 GiB")
+    assert all.contains("Disk activity: 9.0 KiB/s, read and write, 2 disks")
+    assert all.contains("Fullest volume: 75% used")
+    assert all.contains("Network receive: 4.0 KiB/s, send 2.0 KiB/s, lan-test")
+}
+
+test "one reading of a counter is not a rate of zero" {
+    let app = on_page(.Disk)
+    give(mut app, .Disk(rv.core.DiskReading { taken_ns: SEC, devices: [disk("Disk A", 4096)] }), 1)
+    let said = show(app)
+    assert said.contains("Read no data yet")
+    assert !said.contains("0.0 B/s\n")
+    let app = on_page(.Cpu)
+    feed_cpu(mut app, 2, 1)
+    let said = show(app)
+    assert said.contains("no data yet")
+    assert said.contains("Core 1, text\nno data yet, text")
+    app.shared.page = .Overview
+    assert show(app).contains("CPU: no data yet, 2 logical cores")
+}
+
+test "the charts get as many samples as the range and the interval ask for" {
+    let app = on_page(.Cpu)
+    let h = rv.sampler.History.with_capacity(600)
+    for i in 0..600u64 { rv.sampler.History.push(mut h, if i == 590 { Option<f32>.None } else { .Some(i.to_f32()) }) }
+    let minute = views.overview.points(h, app.shared)
+    assert minute.len() == 60
+    assert minute[0] == .Some(540.0) && minute[50] is .None && minute[59] == .Some(599.0)
+    app.shared.settings.fast_ms = 5000
+    assert views.overview.points(h, app.shared).len() == 12
+    app.shared.chart_minutes = 10
+    assert views.overview.points(h, app.shared).len() == 120
+}
+
+test "disks and volumes fail apart from each other" {
+    let app = full(.Disk)
+    give(mut app, .Failed { metric: .Volumes, error: .Denied }, 3)
+    let said = show(app)
+    assert said.contains("Read 2.0 KiB/s")
+    assert said.contains("Denied")
+    let app = full(.Disk)
+    give(mut app, .Failed { metric: .Disk, error: .Unsupported }, 3)
+    let said = show(app)
+    assert said.contains("Unsupported")
+    assert said.contains("/data (FakeFS)")
+}
+
+test "missing memory parts are named and swap appears only when it exists" {
+    let app = on_page(.Memory)
+    give(mut app, .Memory(rv.core.MemoryReading { total: 8 << 30, available: 2 << 30 }), 1)
+    let said = show(app)
+    assert said.contains("Not available")
+    assert said.contains("Swap: not reported")
+    give(mut app, .Memory(rv.core.MemoryReading { total: 8 << 30, available: 2 << 30, swap_total: .Some(0), swap_used: .Some(0) }), 2)
+    assert !show(app).contains("Swap")
+    give(mut app, .Memory(rv.core.MemoryReading { total: 8 << 30, available: 9 << 30 }), 3)
+    assert show(app).contains("not a reading")
+}
+
+test "the core grid fits 1, 8, 24 and 64 cores in the smallest window" {
+    for cores in [1u64, 8, 24, 64] {
+        let app = on_page(.Cpu)
+        feed_cpu(mut app, cores, 70)
+        let w = paint(app, MIN_W, MIN_H)
+        assert dropped(w) == 0
+        let last = cores - 1
+        let said = heard(w)
+        assert said.contains("Core ${last}")
+        assert !said.contains("Core ${cores}")
+        let grid = views.cpu.core_grid(cores, 560.0, 258.0)
+        let id = page_body("cpu").child("cores").child("row${last / grid.cols}").child("core${last}").child("plot")
+        let .Some(r) = w.rect_of(id) else { assert false; return }
+        assert r.w >= 40.0 && r.h >= 16.0
+        assert r.x >= 200.0 && r.x + r.w <= MIN_W
+        assert r.y + r.h <= MIN_H
+    }
+}
+
+test "a disk that is removed gives way to one that is still there" {
+    let app = full(.Disk)
+    // By default the disk with the most traffic.
+    assert show(app).contains("Activity of Disk B")
+    app.disk.picked = .Some(ui.key("Disk A").bits)
+    assert show(app).contains("Activity of Disk A")
+    give(mut app, .Disk(rv.core.DiskReading { taken_ns: 3 * SEC, devices: [disk("Disk B", 9000)] }), 3)
+    let said = show(app)
+    assert said.contains("Activity of Disk B")
+    assert !said.contains("Disk A")
+}
+
+test "an interface that is removed gives way to the busiest and comes back" {
+    let app = full(.Network)
+    app.network.picked = .Some(ui.key("wifi-test").bits)
+    assert show(app).contains("Traffic of wifi-test")
+    give(mut app, .Net(rv.core.NetReading { taken_ns: 3 * SEC, interfaces: [nic("lan-test", 20000, .Up, false)] }), 3)
+    let said = show(app)
+    assert said.contains("Traffic of lan-test")
+    assert said.contains("The interface you picked is not listed now")
+    give(mut app, .Net(rv.core.NetReading { taken_ns: 4 * SEC, interfaces: [nic("lan-test", 30000, .Up, false), nic("wifi-test", 9000, .Up, false)] }), 4)
+    assert show(app).contains("Traffic of wifi-test")
+    give(mut app, .Net(rv.core.NetReading { taken_ns: 5 * SEC }), 5)
+    assert show(app).contains("No network interfaces found")
+}
+
+test "the default interface does not follow every burst" {
+    let steady = nic("lan-test", 9_000_000, .Up, false)
+    let burst = nic("wifi-test", 1_000_000, .Up, false)
+    assert views.network.automatic([steady.clone(), burst.clone()]) == .Some(0)
+    // Wi-Fi moves five times as much in the next second and is still behind in total.
+    let burst = nic("wifi-test", 6_000_000, .Up, false)
+    let steady = nic("lan-test", 9_000_100, .Up, false)
+    assert views.network.automatic([steady.clone(), burst.clone()]) == .Some(0)
+    // Loopback never wins, and a disconnected interface only when nothing else is left.
+    let loop_if = nic("lo-test", 99_000_000, .Up, true)
+    let down = nic("old-test", 99_000_000, .Down, false)
+    assert views.network.automatic([loop_if.clone(), down.clone(), burst.clone()]) == .Some(2)
+    assert views.network.automatic([loop_if.clone(), down.clone()]) == .Some(1)
+    assert views.network.automatic([]) is .None
+}
+
+fn draw_net_windows(app: State, mut v: ui.View<views.network.Msg>) { views.network.draw_on(app.network, app.shared, app.store, true, mut v) }
+fn draw_net_linux(app: State, mut v: ui.View<views.network.Msg>) { views.network.draw_on(app.network, app.shared, app.store, false, mut v) }
+
+test "loopback is not counted on Windows and counted elsewhere" {
+    let app = full(.Network)
+    app.network.picked = .Some(ui.key("lo-test").bits)
+    let sh = ui.FakeShell {}
+    let on_windows = ui.Scene.new<views.network.Msg>(1000.0, 640.0)
+    let _ = on_windows.step_with(app, mut sh, ui.OutlineText {}, draw_net_windows)
+    let body = ui.key("page").child("body")
+    assert on_windows.a11y.speak(body.child("uncounted")).contains("Not counted")
+    assert on_windows.rect_of(body.child("traffic")) is .None
+    let row = body.child("list").child("if2").child(rv.widgets.ACTION)
+    assert on_windows.a11y.speak(row).contains("lo-test, loopback, not counted")
+    let on_linux = ui.Scene.new<views.network.Msg>(1000.0, 640.0)
+    let _ = on_linux.step_with(app, mut sh, ui.OutlineText {}, draw_net_linux)
+    assert on_linux.rect_of(body.child("uncounted")) is .None
+    assert on_linux.a11y.speak(row).contains("in 0.0 B/s")
+}
+
+test "network rates follow the bits setting" {
+    let app = full(.Network)
+    app.shared.settings.network_bits = true
+    let said = show(app)
+    // 4096 bytes are 32768 bits.
+    assert said.contains("Receive 32.8 kbit/s")
+    assert said.contains("in 32.8 kbit/s")
+    assert !said.contains("KiB/s")
+    app.shared.page = .Overview
+    assert show(app).contains("Network receive: 32.8 kbit/s")
+}
+
+test "one range for all pages, and a short history says how short" {
+    let app = on_page(.Cpu)
+    feed_cpu(mut app, 8, 31)
+    assert show(app).contains("Recorded: 30 s of 1 m")
+    let w = paint(app, 1000.0, 640.0)
+    let five = page_body("cpu").child("header").child("range").child("m5").child(rv.widgets.ACTION)
+    assert w.a11y.speak(five).contains("Chart range 5 minutes")
+    assert !w.a11y.speak(five).contains("checked")
+    w.input_with(mut app, ui.Input.Focus { id: five }, draw, on_harness)
+    w.input_with(mut app, .Key { key: .Enter }, draw, on_harness)
+    assert app.shared.chart_minutes == 5
+    repaint(mut w, app)
+    assert w.a11y.speak(five).contains("checked")
+    app.shared.page = .Memory
+    give(mut app, .Memory(rv.core.MemoryReading { total: 8 << 30, available: 2 << 30 }), 31)
+    let said = show(app)
+    assert said.contains("5 m ago")
+    assert said.contains("of 5 m")
+    // The number of samples follows the interval.
+    app.shared.page = .Cpu
+    app.shared.chart_minutes = 1
+    app.shared.settings.fast_ms = 2000
+    assert show(app).contains("Last 1 m")
+}
+
+test "a card opens its page from the keyboard and focus lands on the sidebar" {
+    let app = full(.Overview)
+    let w = paint(app, 1000.0, 640.0)
+    let cards = page_body("overview").child("cards")
+    let memory = cards.child("row0").child("card1").child(rv.widgets.ACTION)
+    assert w.a11y.speak(memory).contains("Memory: 25%, 4.0 GiB of 16.0 GiB, button")
+    // Ten sidebar stops, three ranges, the CPU card, then this one.
+    for _ in 0..15u64 { w.input_with(mut app, .Key { key: .Tab }, draw, on_harness) }
+    assert w.focused() == memory
+    assert w.focus_visible()
+    w.input_with(mut app, .Key { key: .Enter }, draw, on_harness)
+    assert app.shared.page is .Memory
+    assert w.focused() == nav_id(2)
+    assert w.focus_visible()
+}
+
+test "GPU, processes and sensors get a card once they have something to show" {
+    let app = full(.Overview)
+    assert show(app).contains("Not shown: GPU (loading), processes (loading), sensors (loading)")
+    give(mut app, .Gpus(rv.core.GpuReading { taken_ns: SEC, gpus: [rv.core.Gpu { name: "Example GPU", load: .Some(.Ratio(0.4)) }] }), 2)
+    give(mut app, .Processes(rv.core.ProcessReading { taken_ns: SEC, processes: [rv.core.Process { id: rv.core.ProcessId { pid: 1, start_us: 1 }, name: "example" }] }), 2)
+    give(mut app, .Sensors(rv.core.SensorReading { battery: .Some(rv.core.Battery { ratio: 0.8 }) }), 2)
+    let said = show(app)
+    assert said.contains("GPU: 40%, Example GPU")
+    assert said.contains("Processes: 1")
+    assert said.contains("Battery: 80%, power source unknown")
+    assert !said.contains("Not shown")
+}
+
+test "long lists turn pages from the keyboard and start where the selection is" {
+    let app = on_page(.Network)
+    let many: Vec<rv.core.NetCounters> = []
+    for i in 0..30u64 { many.push(nic("port-${i}", i * 1000, .Up, false)) }
+    give(mut app, .Net(rv.core.NetReading { taken_ns: SEC, interfaces: many }), 1)
+    let w = paint(app, MIN_W, MIN_H)
+    let list = page_body("network").child("list")
+    let pages = list.child("pages")
+    // port-29 has the most traffic and is on the last page of eight.
+    assert w.a11y.speak(pages.child("at")).contains("Page 8 of 8")
+    let next = pages.child("next").child(rv.widgets.ACTION)
+    let .Some(r) = w.rect_of(next) else { assert false; return }
+    assert r.y + r.h <= MIN_H
+    w.input_with(mut app, ui.Input.Focus { id: next }, draw, on_harness)
+    w.input_with(mut app, .Key { key: .Space }, draw, on_harness)
+    repaint(mut w, app)
+    assert w.a11y.speak(pages.child("at")).contains("Page 1 of 8")
+    assert w.focused() == next
+    let row = list.child("if2").child(rv.widgets.ACTION)
+    w.input_with(mut app, ui.Input.Focus { id: row }, draw, on_harness)
+    w.input_with(mut app, .Key { key: .Enter }, draw, on_harness)
+    assert app.network.picked == .Some(ui.key("port-2").bits)
+    repaint(mut w, app)
+    assert w.a11y.speak(row).contains("checked")
+}
+
+test "many disks and volumes still fit the smallest window" {
+    let app = on_page(.Disk)
+    let disks: Vec<rv.core.DiskCounters> = []
+    let volumes: Vec<rv.core.Volume> = []
+    for i in 0..9u64 {
+        disks.push(disk("Disk ${i}", 9 - i))
+        volumes.push(volume("/volume-${i}", 100, 50))
+    }
+    give(mut app, .Disk(rv.core.DiskReading { taken_ns: SEC, devices: disks }), 1)
+    give(mut app, .Volumes(rv.core.VolumeReading { volumes }), 1)
+    let w = paint(app, MIN_W, MIN_H)
+    let .Some(r) = w.rect_of(page_body("disk").child("volumes").child("volume_pages")) else { assert false; return }
+    assert r.y + r.h <= MIN_H
+}
+
+test "full charts drop nothing and draw in both themes" {
+    for dark in [true, false] {
+        let app = on_page(.Network)
+        app.shared.settings.theme = if dark { .Dark } else { .Light }
+        app.shared.chart_minutes = 10
+        for t in 1..602u64 {
+            give(mut app, .Net(rv.core.NetReading { taken_ns: t * SEC, interfaces: [nic("lan-test", t * 90_000 + (t * 37 % 101) * 800, .Up, false)] }), t)
+        }
+        let w = paint(app, 1600.0, 900.0)
+        assert dropped(w) == 0
+        assert heard(w).contains("Last 10 m")
+    }
+}
